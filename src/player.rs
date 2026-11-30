@@ -53,6 +53,17 @@ enum PlayerState {
     Exiting(ExitAnim),
 }
 
+/// Which ground cycle the moving frames are drawn from. Tracked rather than
+/// derived in `render` because the exit sequence walks the player towards a
+/// door without touching `vel_x`, so speed alone can't be trusted there.
+#[derive(Clone, Copy, PartialEq)]
+enum Gait {
+    /// The two-frame cycle in the death row's spare cells.
+    Walking,
+    /// The original, longer-strided cycle in the first row.
+    Running,
+}
+
 pub struct Player {
     pub x: f32,
     pub y: f32,
@@ -61,17 +72,25 @@ pub struct Player {
     pub vel_x: f32,
     pub vel_y: f32,
     pub on_ground: bool,
-    was_on_ground: bool,
 
     state: PlayerState,
+    has_cape: bool,
 
     // Spawn position, for reset()
     spawn_x: f32,
     spawn_y: f32,
 
+    /// Steps since the last jump press, so `<= JUMP_BUFFER_STEPS` means a press
+    /// is still pending. `WINDOW_SPENT` once a jump has consumed it.
+    steps_since_press: u8,
+    /// Steps since he was last on the ground, so `<= COYOTE_STEPS` means a jump
+    /// is still allowed. `WINDOW_SPENT` once a jump has consumed it.
+    airborne_steps: u8,
+
     // Animation
     frame: usize,
     frame_time: f32,
+    gait: Gait,
     facing_right: bool,
 }
 
@@ -79,11 +98,58 @@ pub const PLAYER_WIDTH: u32 = 16;
 pub const PLAYER_HEIGHT: u32 = 38;
 
 const PLAYER_SPEED: f32 = 150.0;
+// Top speed while the run button is held. Starting, stopping and turning stay
+// instant at PLAYER_SPEED; only the stretch above walking pace ramps, so the
+// character keeps its tight feel and running adds momentum on top rather than
+// replacing the handling.
+const RUN_SPEED: f32 = 260.0;
+// Build-up is slower than bleed-off, so reaching top speed feels earned but
+// letting go hands control straight back.
+const RUN_ACCELERATION: f32 = 500.0;
+const RUN_DECELERATION: f32 = 800.0;
 const JUMP_SPEED: f32 = 400.0;
+// Both jump-forgiveness windows, in fixed physics steps (the step is always
+// FIXED_DT, so steps and time are interchangeable here; 3 steps is 50 ms).
+//
+// A press is remembered for this long, so pressing a hair *early* - just
+// before touching down - still jumps on landing instead of being swallowed.
+const JUMP_BUFFER_STEPS: u8 = 3;
+// A jump stays allowed for this long after he leaves the ground, so pressing a
+// hair *late* - just after walking off a lip - still jumps instead of nothing.
+const COYOTE_STEPS: u8 = 3;
+// Parks either counter past its window. Jumping spends both, so that one press
+// and one lift-off can never be cashed a second time in mid-air.
+const WINDOW_SPENT: u8 = u8::MAX;
 const GRAVITY: f32 = 1200.0;
 const JUMP_HOLD_GRAVITY: f32 = 800.0; // Reduced gravity while holding jump
 const JUMP_RELEASE_DAMPING: f32 = 0.5; // Velocity multiplier when jump is released
 const FRAME_DURATION: f32 = 0.25;
+// First frame of the running cycle, held as the pose while rising.
+const JUMP_FRAME: usize = 1;
+// The two walking frames sit in the death row's spare cells, just right of its
+// three frames; the running cycle is frames 1 and 2 of the first row. Frame 0
+// there is the idle pose, shared by both gaits.
+const WALK_SRC_X: i32 = (DEATH_FRAMES * PLAYER_WIDTH as usize) as i32;
+// Walking pins `vel_x` to exactly PLAYER_SPEED, so anything above it is the run
+// ramping in. The margin only absorbs float drift, not a real speed difference.
+const RUN_POSE_MARGIN: f32 = 1.0;
+// The falling pose lives in the top-right corner of the sheet. Its white cape
+// streams out behind the character, so the frame is wider than all the others:
+// only the drawn sprite grows, the collision box stays PLAYER_WIDTH.
+const FALL_SRC_X: i32 = 60;
+const FALL_FRAME_WIDTH: u32 = 20;
+// How fast he must be dropping before the cape streams out. Swapping the pose
+// the instant `vel_y` turns positive makes the cape flick out at the apex of
+// every little hop; waiting for real downward speed keeps the rising pose
+// through the top of the arc and lets the cape catch as the fall builds. At
+// GRAVITY this is a touch over 0.1 s (and ~9 px) past the apex.
+const FALL_POSE_SPEED: f32 = 150.0;
+// Distance from a frame's left edge to the centre of the head, for the normal
+// frames and for the wider falling one. The falling frame is placed by its head
+// rather than by its left edge, so the body stays over the collision box and
+// only the cape hangs off the side.
+const HEAD_CENTER_X: i32 = 7;
+const FALL_HEAD_CENTER_X: i32 = 11;
 const DEATH_FRAME_DURATION: f32 = 0.15;
 const DEATH_FRAMES: usize = 3;
 // Each "stepping into the door" frame plays for this long. Deliberately slower
@@ -93,7 +159,8 @@ const EXIT_FRAMES: usize = 3;
 // Vertical tolerance for treating the player's feet as standing on a platform.
 // Platforms move before the player each frame, so this must exceed the distance
 // a platform travels in one frame (100 px/s * delta_time), or the player loses
-// his footing on a slow frame and the platform passes through him.
+// his footing on a slow frame and the platform passes through him. `time`'s
+// MAX_DELTA caps delta_time at 50 ms to keep that true (100 * 0.05 = 5 px).
 const PLATFORM_RIDE_TOLERANCE: f32 = 6.0;
 // Horizontal penetration tolerance for detecting a side-pushing platform,
 // matching PLATFORM_RIDE_TOLERANCE so slow frames don't overshoot the check.
@@ -129,14 +196,27 @@ impl Player {
             vel_x: 0.0,
             vel_y: 0.0,
             on_ground: false,
-            was_on_ground: false,
+            steps_since_press: WINDOW_SPENT,
+            // He spawns in mid-air above the ground, and must not get a free
+            // jump out of it before his feet have touched anything.
+            airborne_steps: WINDOW_SPENT,
             state: PlayerState::Alive,
+            has_cape: false,
             spawn_x: x,
             spawn_y: y,
             frame: 0,
             frame_time: 0.0,
+            gait: Gait::Walking,
             facing_right: true,
         }
+    }
+
+    pub fn has_cape(&self) -> bool {
+        self.has_cape
+    }
+
+    pub fn equip_cape(&mut self) {
+        self.has_cape = true;
     }
 
     /// True while the player is playing his death animation.
@@ -209,9 +289,17 @@ impl Player {
 
                 // Penetration depth in each direction
                 let candidates = [
-                    (player_right - tile_left, -(player_right - tile_left), 0.0f32),
+                    (
+                        player_right - tile_left,
+                        -(player_right - tile_left),
+                        0.0f32,
+                    ),
                     (tile_right - self.x, tile_right - self.x, 0.0f32),
-                    (player_bottom - tile_top, 0.0f32, -(player_bottom - tile_top)),
+                    (
+                        player_bottom - tile_top,
+                        0.0f32,
+                        -(player_bottom - tile_top),
+                    ),
                     (tile_bottom - self.y, 0.0f32, tile_bottom - self.y),
                 ];
 
@@ -332,6 +420,8 @@ impl Player {
                 } else {
                     self.facing_right = dx > 0.0;
                     self.x += step.copysign(dx);
+                    // `step` is PLAYER_SPEED, so he strolls into the door.
+                    self.gait = Gait::Walking;
                     self.step_walk_animation(delta_time);
                 }
             }
@@ -353,21 +443,48 @@ impl Player {
     }
 
     pub fn update(&mut self, input: &InputState, tilemap: &mut TileMap, delta_time: f32) {
-        // Store previous ground state
-        self.was_on_ground = self.on_ground;
+        // Age the remembered press, resetting to zero on a fresh one. A press
+        // made *this* step therefore reads as zero steps old at the jump check
+        // at the end of it, so buffering never delays an ordinary jump.
+        self.steps_since_press = if input.jump_pressed {
+            0
+        } else {
+            self.steps_since_press.saturating_add(1)
+        };
 
-        // Horizontal movement (holding both directions cancels out)
-        self.vel_x = match (input.left, input.right) {
+        // Horizontal movement: releasing stops dead, holding both directions
+        // cancels out, and holding run with a cape accelerates up to RUN_SPEED.
+        let direction = match (input.left, input.right) {
             (true, false) => {
                 self.facing_right = false;
-                -PLAYER_SPEED
+                -1.0
             }
             (false, true) => {
                 self.facing_right = true;
-                PLAYER_SPEED
+                1.0
             }
             _ => 0.0,
         };
+
+        if direction == 0.0 {
+            self.vel_x = 0.0;
+        } else {
+            let target = if input.run && self.has_cape {
+                RUN_SPEED
+            } else {
+                PLAYER_SPEED
+            };
+            // Speed measured along the direction being held. A standing start
+            // reads as zero and a turn reads as negative, so both floor to
+            // walking pace and the character never slides through a reversal.
+            let speed = (self.vel_x * direction).max(PLAYER_SPEED);
+            let speed = if speed < target {
+                (speed + RUN_ACCELERATION * delta_time).min(target)
+            } else {
+                (speed - RUN_DECELERATION * delta_time).max(target)
+            };
+            self.vel_x = direction * speed;
+        }
 
         // Variable jump height: if player releases jump while going up, cut the jump short
         if !input.jump && self.vel_y < 0.0 {
@@ -437,6 +554,15 @@ impl Player {
                 .any(|platform| self.feet_on_platform(platform));
         }
 
+        // Coyote time is measured from the ground state resolved just above, so
+        // it counts real support - a block at his side or overhead never
+        // refreshes it, for the same reasons that keep it out of `on_ground`.
+        self.airborne_steps = if self.on_ground {
+            0
+        } else {
+            self.airborne_steps.saturating_add(1)
+        };
+
         // Touch all tiles the player is currently overlapping
         self.touch_tiles(tilemap);
 
@@ -449,21 +575,48 @@ impl Player {
             .x
             .clamp(0.0, (level_width - self.width as f32).max(0.0));
 
-        // Jump logic (after collision so we know if we just landed)
-        let just_landed = !self.was_on_ground && self.on_ground;
+        // Jump logic (after collision so we know whether he is grounded)
 
-        // Jump if: just pressed jump while grounded, OR just landed while holding jump
-        if self.on_ground && (input.jump_pressed || (just_landed && input.jump)) {
+        // Both sides of the press are forgiven: `steps_since_press` remembers a
+        // press made just before landing, `airborne_steps` keeps the jump
+        // available just after walking off an edge. Only a fresh press ever
+        // resets the former, so holding the button down still cannot bounce
+        // him - he has to release and press again.
+        if self.airborne_steps <= COYOTE_STEPS && self.steps_since_press <= JUMP_BUFFER_STEPS {
             self.vel_y = -JUMP_SPEED;
             self.on_ground = false;
+            // Spend both windows. Leaving either armed would let a second press
+            // moments later cash the same lift-off again as a mid-air jump.
+            self.steps_since_press = WINDOW_SPENT;
+            self.airborne_steps = WINDOW_SPENT;
         }
 
         self.update_animation(delta_time);
     }
 
     fn update_animation(&mut self, delta_time: f32) {
-        if self.vel_x.abs() > 0.1 && self.on_ground {
-            self.step_walk_animation(delta_time);
+        if !self.on_ground {
+            // Airborne: hold the first running frame (legs apart) as the jump
+            // pose. Once he is dropping fast enough, `render` swaps in the
+            // falling pose instead, so the arc reads as rise-then-fall.
+            self.gait = Gait::Running;
+            self.frame = JUMP_FRAME;
+            self.frame_time = 0.0;
+        } else if self.vel_x.abs() > 0.1 {
+            // Pick the gait from how fast he is actually moving rather than
+            // from the run button: the run ramps in over PLAYER_SPEED, so his
+            // legs stay in step with his speed through the acceleration and
+            // through the coast back down after the button is let go.
+            self.gait = if self.vel_x.abs() > PLAYER_SPEED + RUN_POSE_MARGIN {
+                Gait::Running
+            } else {
+                Gait::Walking
+            };
+            // Cycle the legs in proportion to ground speed, so a run doesn't
+            // read as a moonwalk. Scaled here rather than inside
+            // `step_walk_animation` because the exit animation drives that
+            // directly while moving the player without touching `vel_x`.
+            self.step_walk_animation(delta_time * self.vel_x.abs() / PLAYER_SPEED);
         } else {
             // Frame 0 is idle
             self.frame = 0;
@@ -872,16 +1025,45 @@ impl Player {
     }
 
     pub fn reset(&mut self) {
+        self.has_cape = false;
         self.x = self.spawn_x;
         self.y = self.spawn_y;
         self.vel_x = 0.0;
         self.vel_y = 0.0;
         self.on_ground = false;
-        self.was_on_ground = false;
+        // Respawn owes him nothing: a press buffered as he died must not fire,
+        // and he gets no coyote jump until his feet touch down again.
+        self.steps_since_press = WINDOW_SPENT;
+        self.airborne_steps = WINDOW_SPENT;
         self.frame = 0;
         self.frame_time = 0.0;
+        self.gait = Gait::Walking;
         self.facing_right = true;
         self.state = PlayerState::Alive;
+    }
+
+    /// Sprite-sheet position of the current body frame.
+    ///
+    /// The idle frame and the whole running cycle come from the first row; only
+    /// the two moving frames of a walk come from the walking cycle, which lives
+    /// in the death row's spare cells.
+    fn body_frame_src(&self) -> (i32, i32) {
+        let cell = |x: i32, frame: usize| x + (frame * self.width as usize) as i32;
+        if self.gait == Gait::Walking && self.frame > 0 {
+            (cell(WALK_SRC_X, self.frame - 1), self.height as i32)
+        } else {
+            (cell(0, self.frame), 0)
+        }
+    }
+
+    /// Whether the wide cape-trailing pose should be drawn.
+    ///
+    /// Not simply "moving downward": he has to be dropping at
+    /// `FALL_POSE_SPEED` before the cape catches, so the rising pose carries
+    /// through the apex of the arc instead of flicking over the moment
+    /// `vel_y` crosses zero.
+    fn uses_fall_pose(&self) -> bool {
+        self.has_cape && !self.on_ground && self.vel_y >= FALL_POSE_SPEED
     }
 
     pub fn render(
@@ -891,27 +1073,61 @@ impl Player {
         camera_x: i32,
         camera_y: i32,
     ) {
-        let (src_x, src_y) = match self.state {
+        // The source frame, plus its width and the distance from its left edge
+        // to the centre of the head — the falling pose is wider than the rest,
+        // so those two can't be assumed to be the player's own.
+        let (src_x, src_y, frame_width, head_center) = match self.state {
             // Third sprite-sheet row: the "stepping into the door" frames.
             PlayerState::Exiting(anim) if anim.phase == ExitPhase::Entering => (
                 (anim.frame * self.width as usize) as i32,
                 (self.height * 2) as i32,
+                self.width,
+                HEAD_CENTER_X,
             ),
             // Second row: the death frames.
             PlayerState::Dying(anim) => (
                 (anim.frame * self.width as usize) as i32,
                 self.height as i32,
+                self.width,
+                HEAD_CENTER_X,
             ),
-            // First row: idle/walk frames (also used while landing at or
-            // walking towards a door during the exit sequence).
-            _ => ((self.frame * self.width as usize) as i32, 0),
+            // Dropping fast enough for the cape to catch (including the fall
+            // onto a door's base height): the wide top-right pose, cape
+            // trailing behind him.
+            _ if self.uses_fall_pose() => (FALL_SRC_X, 0, FALL_FRAME_WIDTH, FALL_HEAD_CENTER_X),
+            // Idle, or one of the two ground cycles (also used while rising,
+            // and while walking towards a door during the exit sequence).
+            _ => {
+                let (src_x, src_y) = self.body_frame_src();
+                (src_x, src_y, self.width, HEAD_CENTER_X)
+            }
         };
-        let src_rect = sdl2::rect::Rect::new(src_x, src_y, self.width, self.height);
+        // The bottom half of character.png stores the matching cape-free frames.
+        let src_y = src_y
+            + if self.has_cape {
+                0
+            } else {
+                (texture.query().height / 2) as i32
+            };
+        let src_rect = sdl2::rect::Rect::new(src_x, src_y, frame_width, self.height);
 
+        // Line the drawn head up with where the head sits in a normal frame, so
+        // a wider frame adds cape without shifting the character off his
+        // collision box. `copy_ex` mirrors inside the destination rect, which
+        // puts the head `width - 1 - centre` from its left edge when facing
+        // left — and swings the cape over to the other side with it.
+        let head_offset = |width: u32, center: i32| {
+            if self.facing_right {
+                center
+            } else {
+                width as i32 - 1 - center
+            }
+        };
         let dst_rect = sdl2::rect::Rect::new(
-            self.x as i32 - camera_x,
+            self.x as i32 - camera_x + head_offset(self.width, HEAD_CENTER_X)
+                - head_offset(frame_width, head_center),
             self.y as i32 - camera_y,
-            self.width,
+            frame_width,
             self.height,
         );
 
@@ -933,6 +1149,388 @@ mod tests {
     use crate::input::InputState;
     use crate::level::LevelData;
     use crate::tiles;
+    use crate::time::FIXED_DT;
+
+    /// Flat ground across the whole map, with his feet resting on it.
+    fn on_flat_ground() -> (Player, TileMap) {
+        let mut grid = vec![vec![tiles::EMPTY; 10]; 4];
+        grid[1] = vec![tiles::SOLID; 10];
+        let mut player = Player::new(40.0, TILE_SIZE - PLAYER_HEIGHT as f32);
+        let mut tilemap = TileMap::from_data(grid);
+        player.update(&InputState::new(), &mut tilemap, FIXED_DT);
+        assert!(player.on_ground, "player should start grounded");
+        (player, tilemap)
+    }
+
+    /// Ground for the first three columns, then a drop, so he can walk off a
+    /// lip. His feet rest on the ledge at the start.
+    fn on_a_ledge() -> (Player, TileMap) {
+        let mut grid = vec![vec![tiles::EMPTY; 10]; 4];
+        grid[1][..3].fill(tiles::SOLID);
+        let mut player = Player::new(0.0, TILE_SIZE - PLAYER_HEIGHT as f32);
+        let mut tilemap = TileMap::from_data(grid);
+        player.update(&InputState::new(), &mut tilemap, FIXED_DT);
+        assert!(player.on_ground, "player should start on the ledge");
+        (player, tilemap)
+    }
+
+    fn press() -> InputState {
+        InputState {
+            jump: true,
+            jump_pressed: true,
+            ..InputState::new()
+        }
+    }
+
+    /// The whole point of the buffer: a press made just before touchdown is
+    /// remembered and fires on landing instead of being swallowed.
+    #[test]
+    fn a_press_just_before_landing_is_buffered() {
+        // How many steps a clean fall takes, as the reference to press against.
+        let landing_step = {
+            let (mut player, mut tilemap) = on_flat_ground();
+            player.y -= 60.0; // lift him into the air
+            player.on_ground = false;
+            let mut step = 0;
+            while !player.on_ground {
+                player.update(&InputState::new(), &mut tilemap, FIXED_DT);
+                step += 1;
+                assert!(step < 200, "player never landed");
+            }
+            step
+        };
+        assert!(
+            landing_step > JUMP_BUFFER_STEPS as usize + 2,
+            "the fall must be long enough to press early in it"
+        );
+
+        // Pressing within the window before touchdown jumps on landing;
+        // pressing well outside it is forgotten, as it was before.
+        for (press_step, should_jump) in [
+            (landing_step - 1, true),
+            (landing_step - JUMP_BUFFER_STEPS as usize, true),
+            (landing_step - JUMP_BUFFER_STEPS as usize - 3, false),
+        ] {
+            let (mut player, mut tilemap) = on_flat_ground();
+            player.y -= 60.0;
+            player.on_ground = false;
+
+            let mut jumped = false;
+            for step in 1..=landing_step + 2 {
+                let input = if step == press_step {
+                    press()
+                } else {
+                    InputState::new()
+                };
+                player.update(&input, &mut tilemap, FIXED_DT);
+                if player.vel_y < 0.0 {
+                    jumped = true;
+                }
+            }
+            assert_eq!(
+                jumped, should_jump,
+                "press at step {press_step} of a {landing_step}-step fall: \
+                 expected jumped = {should_jump}"
+            );
+        }
+    }
+
+    /// Coyote time: a press a few steps *after* walking off the lip still
+    /// jumps, and one past the window does not. `nth_airborne_step` is which
+    /// step off the ledge the press lands on - the step he leaves the ground
+    /// counts as the first, so the boundary sits exactly at COYOTE_STEPS.
+    #[test]
+    fn a_press_just_after_leaving_the_ledge_still_jumps() {
+        for nth_airborne_step in 2..=COYOTE_STEPS + 1 {
+            let (mut player, mut tilemap) = on_a_ledge();
+            let walk_right = InputState {
+                right: true,
+                ..InputState::new()
+            };
+
+            // Walk off the lip. That last step is airborne step 1.
+            let mut steps = 0;
+            while player.on_ground {
+                player.update(&walk_right, &mut tilemap, FIXED_DT);
+                steps += 1;
+                assert!(steps < 200, "player never left the ledge");
+            }
+            assert!(player.vel_y > 0.0, "he should be falling off the ledge");
+            assert_eq!(player.airborne_steps, 1);
+
+            // Coast to the step before the one being tested, then press.
+            while player.airborne_steps < nth_airborne_step - 1 {
+                player.update(&walk_right, &mut tilemap, FIXED_DT);
+            }
+            let mut input = press();
+            input.right = true;
+            player.update(&input, &mut tilemap, FIXED_DT);
+
+            let should_jump = nth_airborne_step <= COYOTE_STEPS;
+            assert_eq!(
+                player.vel_y < 0.0,
+                should_jump,
+                "pressing on airborne step {nth_airborne_step} \
+                 (window is {COYOTE_STEPS}): expected jumped = {should_jump}, \
+                 vel_y = {}",
+                player.vel_y
+            );
+        }
+    }
+
+    /// The two windows must not combine into a mid-air double jump: jumping
+    /// spends the coyote window, so a second press moments later does nothing.
+    #[test]
+    fn coyote_time_cannot_be_cashed_twice_for_a_double_jump() {
+        let (mut player, mut tilemap) = on_flat_ground();
+
+        player.update(&press(), &mut tilemap, FIXED_DT);
+        assert!(player.vel_y < 0.0, "the first press should jump");
+        assert!(!player.on_ground);
+
+        // Press again on every step of the rise - the whole coyote window and
+        // well past it. He must only ever slow under gravity, never re-launch.
+        let mut previous = player.vel_y;
+        for step in 1..=COYOTE_STEPS as usize + 6 {
+            player.update(&press(), &mut tilemap, FIXED_DT);
+            assert!(
+                player.vel_y > previous,
+                "step {step}: a second press re-launched him \
+                 ({previous} -> {})",
+                player.vel_y
+            );
+            previous = player.vel_y;
+        }
+    }
+
+    /// Buffering must not put latency into an ordinary jump: a press made while
+    /// standing on the ground still fires on that very step.
+    #[test]
+    fn a_grounded_press_jumps_on_the_same_step() {
+        let (mut player, mut tilemap) = on_flat_ground();
+        player.update(&press(), &mut tilemap, FIXED_DT);
+
+        assert_eq!(
+            player.vel_y, -JUMP_SPEED,
+            "a grounded press should launch on the same step it is made"
+        );
+        assert!(!player.on_ground);
+    }
+
+    /// A moving platform underfoot is real support, so it must refresh coyote
+    /// time and a press while riding must jump exactly as it does off a tile.
+    #[test]
+    fn riding_a_platform_refreshes_coyote_time() {
+        let mut tilemap = map_with_active_right_platform();
+        // Standing on top of the platform, whose rect spans y 80..120.
+        let mut player = Player::new(90.0, 80.0 - PLAYER_HEIGHT as f32);
+
+        // The engine updates the tilemap before the player; mirror that here.
+        for step in 0..5 {
+            tilemap.update(FIXED_DT);
+            player.update(&InputState::new(), &mut tilemap, FIXED_DT);
+            assert!(
+                player.on_ground,
+                "step {step}: should be riding the platform"
+            );
+            assert_eq!(
+                player.airborne_steps, 0,
+                "step {step}: a platform underfoot should count as ground"
+            );
+        }
+
+        tilemap.update(FIXED_DT);
+        player.update(&press(), &mut tilemap, FIXED_DT);
+        assert_eq!(player.vel_y, -JUMP_SPEED, "should jump off the platform");
+        assert!(!player.on_ground);
+    }
+
+    /// Dying must not hand him a jump on respawn: a press buffered as he died,
+    /// and the ground he died on, are both forgotten by `reset`.
+    #[test]
+    fn respawn_owes_no_buffered_jump() {
+        let (mut player, mut tilemap) = on_flat_ground();
+
+        // Buffer a press, then die and respawn before it could be spent.
+        player.steps_since_press = 0;
+        player.kill();
+        player.reset();
+
+        assert_eq!(
+            player.steps_since_press, WINDOW_SPENT,
+            "respawn kept a press"
+        );
+        assert_eq!(
+            player.airborne_steps, WINDOW_SPENT,
+            "respawn kept coyote time"
+        );
+
+        // The first step after respawning must not launch him upward.
+        player.update(&InputState::new(), &mut tilemap, FIXED_DT);
+        assert!(player.vel_y >= 0.0, "player jumped on respawn");
+    }
+
+    /// Walking and running must draw from different cycles, and each frame of
+    /// each cycle must land on its own sprite-sheet cell.
+    #[test]
+    fn walking_and_running_use_separate_sprite_cycles() {
+        let mut player = Player::new(0.0, 0.0);
+        let w = PLAYER_WIDTH as i32;
+        let row1 = PLAYER_HEIGHT as i32;
+
+        // Idle is the shared first cell of the top row, whatever the gait.
+        for gait in [Gait::Walking, Gait::Running] {
+            player.gait = gait;
+            player.frame = 0;
+            assert_eq!(player.body_frame_src(), (0, 0), "idle must be shared");
+        }
+
+        // Running: frames 1 and 2 of the top row, exactly as before.
+        player.gait = Gait::Running;
+        player.frame = 1;
+        assert_eq!(player.body_frame_src(), (w, 0));
+        player.frame = 2;
+        assert_eq!(player.body_frame_src(), (2 * w, 0));
+
+        // Walking: the death row's two spare cells, right of its three frames.
+        player.gait = Gait::Walking;
+        player.frame = 1;
+        assert_eq!(player.body_frame_src(), (WALK_SRC_X, row1));
+        player.frame = 2;
+        assert_eq!(player.body_frame_src(), (WALK_SRC_X + w, row1));
+
+        // Those cells must start past the death frames and stay on the sheet.
+        assert_eq!(WALK_SRC_X, DEATH_FRAMES as i32 * w);
+        assert!(WALK_SRC_X + 2 * w <= 80, "walk cycle runs off the sheet");
+    }
+
+    /// The gait follows actual speed, not the run button: he keeps walking
+    /// legs until the run has actually ramped him past walking pace.
+    #[test]
+    fn gait_follows_speed_not_the_run_button() {
+        let mut tilemap = TileMap::from_data(vec![vec![tiles::EMPTY; 10], vec![tiles::SOLID; 10]]);
+        // Stand him on the solid row so he is grounded and can move.
+        let mut player = Player::new(16.0, TILE_SIZE - PLAYER_HEIGHT as f32);
+        player.equip_cape();
+
+        let run_right = InputState {
+            right: true,
+            run: true,
+            ..InputState::new()
+        };
+        let walk_right = InputState {
+            right: true,
+            ..InputState::new()
+        };
+
+        // Settle on the ground.
+        player.update(&InputState::new(), &mut tilemap, FIXED_DT);
+        assert!(player.on_ground, "player should be standing on the ground");
+
+        // Plain walking never reaches the running cycle.
+        for _ in 0..30 {
+            player.update(&walk_right, &mut tilemap, FIXED_DT);
+            assert_eq!(player.vel_x, PLAYER_SPEED, "walking should pin vel_x");
+            assert!(player.gait == Gait::Walking, "walking used the run cycle");
+        }
+
+        // Holding run: the very first step is still at walking pace, so the
+        // legs must not snap to the run cycle before he has actually sped up.
+        player.update(&run_right, &mut tilemap, FIXED_DT);
+        assert!(
+            player.vel_x > PLAYER_SPEED,
+            "run should start ramping immediately"
+        );
+
+        // Once up to speed he is unambiguously running.
+        for _ in 0..30 {
+            player.update(&run_right, &mut tilemap, FIXED_DT);
+        }
+        assert_eq!(player.vel_x, RUN_SPEED, "should have reached top speed");
+        assert!(player.gait == Gait::Running, "running used the walk cycle");
+
+        // Letting go of run coasts back down, and the legs return to walking
+        // only once he is actually back at walking pace.
+        loop {
+            player.update(&walk_right, &mut tilemap, FIXED_DT);
+            if player.vel_x <= PLAYER_SPEED + RUN_POSE_MARGIN {
+                break;
+            }
+            assert!(
+                player.gait == Gait::Running,
+                "still faster than walking pace ({}), so the legs should run",
+                player.vel_x
+            );
+        }
+        assert_eq!(player.vel_x, PLAYER_SPEED);
+        assert!(player.gait == Gait::Walking, "should be walking again");
+
+        // Standing still falls back to the idle frame.
+        player.update(&InputState::new(), &mut tilemap, FIXED_DT);
+        assert_eq!(player.frame, 0, "idle frame expected when stopped");
+    }
+
+    /// The cape pose must not flick out at the apex of the arc: a player who
+    /// has only just started dropping still uses the rising pose, and the
+    /// swap happens once he is falling at `FALL_POSE_SPEED`.
+    #[test]
+    fn cape_pose_waits_for_real_falling_speed() {
+        let mut player = Player::new(0.0, 0.0);
+        player.equip_cape();
+        player.on_ground = false;
+
+        // Rising, and the moment at the very top of the arc.
+        for vel_y in [-JUMP_SPEED, -1.0, 0.0] {
+            player.vel_y = vel_y;
+            assert!(
+                !player.uses_fall_pose(),
+                "vel_y = {vel_y}: should still hold the rising pose"
+            );
+        }
+
+        // Just barely dropping - still too slow for the cape to catch.
+        player.vel_y = FALL_POSE_SPEED - 1.0;
+        assert!(!player.uses_fall_pose(), "cape caught too early");
+
+        // At and beyond the threshold the cape streams out.
+        for vel_y in [FALL_POSE_SPEED, FALL_POSE_SPEED + 200.0] {
+            player.vel_y = vel_y;
+            assert!(
+                player.uses_fall_pose(),
+                "vel_y = {vel_y}: cape should be out"
+            );
+        }
+
+        // Grounded never uses the falling pose, however large vel_y is.
+        player.on_ground = true;
+        player.vel_y = FALL_POSE_SPEED + 200.0;
+        assert!(
+            !player.uses_fall_pose(),
+            "grounded must not use the fall pose"
+        );
+    }
+
+    /// The threshold is reached a short way into the fall, not many frames
+    /// later: after a full jump the cape is out well before he lands.
+    #[test]
+    fn cape_pose_engages_shortly_after_the_apex() {
+        let mut player = Player::new(0.0, 0.0);
+        player.equip_cape();
+        player.on_ground = false;
+        player.vel_y = 0.0;
+
+        let mut frames = 0;
+        while !player.uses_fall_pose() {
+            player.vel_y += GRAVITY * FIXED_DT;
+            frames += 1;
+            assert!(frames < 60, "cape pose never engaged while falling");
+        }
+
+        assert!(
+            (4..=10).contains(&frames),
+            "cape should catch a few frames past the apex, took {frames}"
+        );
+    }
 
     /// Build a 10x10 level of open air with a single right-moving platform
     /// (tile 10) occupying tile (2, 2) — its rect spans x in [80, 120],
@@ -943,6 +1541,167 @@ mod tests {
         let mut tilemap = TileMap::from_data(grid);
         tilemap.activate_platform(2, 2);
         tilemap
+    }
+
+    /// A player standing on a wide strip of solid ground with open air above,
+    /// for testing horizontal movement with nothing to collide with.
+    fn standing() -> (Player, TileMap) {
+        let mut grid = vec![vec![tiles::EMPTY; 40]; 12];
+        grid[4] = vec![tiles::SOLID; 40];
+        {
+            let mut player = Player::new(400.0, 122.0);
+            player.equip_cape();
+            (player, TileMap::from_data(grid))
+        }
+    }
+
+    /// Hold right (optionally with run) for `frames` and return the new `vel_x`.
+    fn hold_right(frames: usize, run: bool, player: &mut Player, tilemap: &mut TileMap) -> f32 {
+        let input = InputState {
+            right: true,
+            run,
+            ..Default::default()
+        };
+        for _ in 0..frames {
+            player.update(&input, tilemap, FIXED_DT);
+        }
+        player.vel_x
+    }
+
+    #[test]
+    fn running_requires_a_cape_and_reset_removes_it() {
+        let (mut player, mut tilemap) = standing();
+        player.reset();
+        assert!(!player.has_cape());
+        assert_eq!(hold_right(30, true, &mut player, &mut tilemap), PLAYER_SPEED);
+        player.vel_y = FALL_POSE_SPEED;
+        player.on_ground = false;
+        assert!(!player.uses_fall_pose());
+        player.equip_cape();
+        assert!(player.uses_fall_pose());
+        assert_eq!(hold_right(30, true, &mut player, &mut tilemap), RUN_SPEED);
+        player.reset();
+        assert!(!player.has_cape());
+        assert_eq!(hold_right(30, true, &mut player, &mut tilemap), PLAYER_SPEED);
+    }
+
+    #[test]
+    fn walking_is_unchanged_when_run_is_not_held() {
+        // Whatever the run mechanic does, plain walking must still be the flat
+        // instant-on PLAYER_SPEED the existing levels were built around.
+        for frames in [1, 2, 10, 120] {
+            let (mut player, mut tilemap) = standing();
+            assert_eq!(
+                hold_right(frames, false, &mut player, &mut tilemap),
+                PLAYER_SPEED
+            );
+        }
+    }
+
+    #[test]
+    fn holding_run_builds_speed_and_caps_at_run_speed() {
+        let (mut player, mut tilemap) = standing();
+
+        // The first frame is walking pace plus one step of acceleration, so the
+        // character responds instantly rather than easing up from a standstill.
+        let first = hold_right(1, true, &mut player, &mut tilemap);
+        assert!(
+            first > PLAYER_SPEED && first < PLAYER_SPEED + 20.0,
+            "run should start from walking pace, got {first}"
+        );
+
+        // It converges on RUN_SPEED and never overshoots.
+        assert_eq!(hold_right(120, true, &mut player, &mut tilemap), RUN_SPEED);
+    }
+
+    #[test]
+    fn reaching_top_speed_takes_about_a_fifth_of_a_second() {
+        // Long enough that the build-up reads as momentum, short enough to be
+        // usable in a corridor. Guards the tuning against accidental edits.
+        let frames_to_top = (1..=200)
+            .find(|&f| {
+                let (mut player, mut tilemap) = standing();
+                hold_right(f, true, &mut player, &mut tilemap) >= RUN_SPEED
+            })
+            .expect("should reach top speed");
+        let secs = frames_to_top as f32 * FIXED_DT;
+        assert!(
+            (0.15..=0.30).contains(&secs),
+            "time to top speed was {secs}s"
+        );
+    }
+
+    #[test]
+    fn releasing_run_bleeds_back_down_to_walking_speed() {
+        let (mut player, mut tilemap) = standing();
+        hold_right(120, true, &mut player, &mut tilemap);
+
+        // Speed comes off over several frames rather than snapping, so letting
+        // go of run keeps the momentum readable.
+        let after_one = hold_right(1, false, &mut player, &mut tilemap);
+        assert!(
+            after_one > PLAYER_SPEED && after_one < RUN_SPEED,
+            "expected a gradual bleed, got {after_one}"
+        );
+        assert_eq!(
+            hold_right(120, false, &mut player, &mut tilemap),
+            PLAYER_SPEED
+        );
+    }
+
+    #[test]
+    fn turning_around_while_running_snaps_to_walking_speed() {
+        let (mut player, mut tilemap) = standing();
+        assert_eq!(hold_right(120, true, &mut player, &mut tilemap), RUN_SPEED);
+
+        // A reversal must not carry the run's momentum through the turn, or the
+        // character would skate past the spot the player aimed at. Run is still
+        // held here, so the new direction restarts from walking pace and begins
+        // building again — it must not inherit the old direction's top speed.
+        let input = InputState {
+            left: true,
+            run: true,
+            ..Default::default()
+        };
+        player.update(&input, &mut tilemap, FIXED_DT);
+        assert!(
+            player.vel_x < 0.0 && player.vel_x.abs() < PLAYER_SPEED + 20.0,
+            "turn should restart from walking pace, got {}",
+            player.vel_x
+        );
+    }
+
+    #[test]
+    fn releasing_the_direction_still_stops_dead_even_at_run_speed() {
+        let (mut player, mut tilemap) = standing();
+        hold_right(120, true, &mut player, &mut tilemap);
+
+        player.update(&InputState::default(), &mut tilemap, FIXED_DT);
+        assert_eq!(player.vel_x, 0.0);
+    }
+
+    #[test]
+    fn the_run_ramp_is_expressed_per_second_not_per_frame() {
+        // Physics is pinned to FIXED_DT today, but the ramp must not silently
+        // depend on that the way the jump-cut damping does.
+        let sample = |dt: f32| {
+            let (mut player, mut tilemap) = standing();
+            let input = InputState {
+                right: true,
+                run: true,
+                ..Default::default()
+            };
+            for _ in 0..(0.1 / dt).round() as usize {
+                player.update(&input, &mut tilemap, dt);
+            }
+            player.vel_x
+        };
+        let coarse = sample(1.0 / 60.0);
+        let fine = sample(1.0 / 240.0);
+        assert!(
+            (coarse - fine).abs() < 1.0,
+            "ramp differed with step size: {coarse} vs {fine}"
+        );
     }
 
     /// An airborne player who reaches a door must first fall to the door's base
@@ -1226,7 +1985,10 @@ mod tests {
                 player.update(&input, &mut tilemap, dt);
                 let gap = player.y - block_bottom; // player's top below the block
 
-                assert!(!player.is_dead(), "hold={hold_jump} frame {frame}: must not die");
+                assert!(
+                    !player.is_dead(),
+                    "hold={hold_jump} frame {frame}: must not die"
+                );
                 // The upward jump is gone immediately and never returns.
                 assert!(
                     player.vel_y >= -0.01,

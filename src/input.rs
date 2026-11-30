@@ -13,6 +13,9 @@ pub struct InputState {
     pub right: bool,
     pub jump: bool,
     pub jump_pressed: bool,
+    /// Held run modifier: horizontal speed builds toward a higher top speed
+    /// instead of being pinned at walking pace. See [`crate::player`].
+    pub run: bool,
 }
 
 impl InputState {
@@ -91,7 +94,8 @@ impl InputSource for SdlInput {
                 }
                 Event::ControllerDeviceAdded { which, .. } => {
                     if let Ok(controller) = self.controller_subsystem.open(which) {
-                        self.controllers.insert(controller.instance_id(), controller);
+                        self.controllers
+                            .insert(controller.instance_id(), controller);
                     }
                 }
                 Event::ControllerDeviceRemoved { which, .. } => {
@@ -127,6 +131,8 @@ impl InputSource for SdlInput {
         let key_right = self.pressed_keys.contains(&Keycode::Right)
             || self.pressed_keys.contains(&Keycode::D);
         let key_jump = self.pressed_keys.contains(&Keycode::Space);
+        let key_run = self.pressed_keys.contains(&Keycode::LShift)
+            || self.pressed_keys.contains(&Keycode::RShift);
 
         let pad_left = self
             .pressed_buttons
@@ -138,13 +144,14 @@ impl InputSource for SdlInput {
             .values()
             .any(|b| b.contains(&Button::DPadRight))
             || self.stick_x.values().any(|&v| v > AXIS_DEADZONE);
-        // A/B (or X/Y) all jump, so the binding feels natural on any layout.
-        let pad_jump = self.pressed_buttons.values().any(|b| {
-            b.contains(&Button::A)
-                || b.contains(&Button::B)
-                || b.contains(&Button::X)
-                || b.contains(&Button::Y)
-        });
+        let pad_jump = self
+            .pressed_buttons
+            .values()
+            .any(|b| b.contains(&Button::A));
+        let pad_run = self
+            .pressed_buttons
+            .values()
+            .any(|b| b.contains(&Button::B) || b.contains(&Button::X));
 
         let jump = key_jump || pad_jump;
         let state = InputState {
@@ -153,6 +160,7 @@ impl InputSource for SdlInput {
             jump,
             // Edge-detect a jump press across all sources.
             jump_pressed: jump && !self.prev_jump,
+            run: key_run || pad_run,
         };
         self.prev_jump = jump;
         state
