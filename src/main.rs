@@ -3,6 +3,7 @@
 // output, and this has no effect on other platforms.
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
+use rustgame::display;
 use rustgame::engine::{GameEngine, OnDeath};
 use rustgame::input::{InputSource, InputState, SdlInput};
 use rustgame::level;
@@ -11,10 +12,11 @@ use rustgame::tiles::TILE_SIZE;
 use rustgame::time::{FIXED_DT, FixedTimestep, RealTime, TimeProvider};
 use rustgame::{SCREEN_HEIGHT, SCREEN_WIDTH};
 
-fn parse_args() -> Result<(usize, String), String> {
+fn parse_args() -> Result<(usize, String, Option<u32>), String> {
     let mut args = std::env::args().skip(1);
     let mut start = 0usize;
     let mut levels_dir = "levels".to_string();
+    let mut scale = None;
 
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -31,15 +33,21 @@ fn parse_args() -> Result<(usize, String), String> {
                     .next()
                     .ok_or_else(|| "--levels-dir requires a directory path".to_string())?;
             }
+            "--scale" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--scale requires a factor (1 or 2)".to_string())?;
+                scale = Some(display::parse_scale_arg(&val)?);
+            }
             other => {
                 return Err(format!(
-                    "unknown argument '{other}' (expected --start-level <index> or --levels-dir <dir>)"
+                    "unknown argument '{other}' (expected --start-level <index>, --levels-dir <dir>, or --scale <1|2>)"
                 ));
             }
         }
     }
 
-    Ok((start, levels_dir))
+    Ok((start, levels_dir, scale))
 }
 
 fn set_window_title(canvas: &mut sdl2::render::WindowCanvas, engine: &GameEngine) {
@@ -73,31 +81,31 @@ fn main() -> Result<(), String> {
     chdir_to_bundle_resources();
 
     // Parse CLI flags before creating the window so bad arguments fail fast.
-    let (start, levels_dir) = parse_args()?;
+    let (start, levels_dir, scale) = parse_args()?;
+
+    // Configure crisp nearest-neighbor scaling and Windows DPI awareness before
+    // initialising SDL video.
+    display::configure_dpi_hints();
 
     // Initialize SDL2
     let sdl_context = sdl2::init()?;
     let video_subsystem = sdl_context.video()?;
     let controller_subsystem = sdl_context.game_controller()?;
 
-    // Create a window
-    let window = video_subsystem
-        .window("Platform Game", SCREEN_WIDTH, SCREEN_HEIGHT)
-        .position_centered()
-        .build()
-        .map_err(|e| e.to_string())?;
-
-    // Create a canvas for rendering. `present_vsync` makes `canvas.present()`
+    // Create the window and accelerated vsync canvas, automatically scaling
+    // 1x1 -> 2x2 on high-DPI displays. `present_vsync` makes `canvas.present()`
     // block until the display's next refresh, which both stops the frame from
     // being torn mid-scanout and paces the loop in step with the panel — a
     // software timer running free at 60 Hz drifts against the refresh and
     // periodically shows a frame twice.
-    let mut canvas = window
-        .into_canvas()
-        .accelerated()
-        .present_vsync()
-        .build()
-        .map_err(|e| e.to_string())?;
+    let mut canvas = display::create_window_and_canvas(
+        &video_subsystem,
+        "Platform Game",
+        SCREEN_WIDTH,
+        SCREEN_HEIGHT,
+        true,
+        scale,
+    )?;
 
     // Get the texture creator
     let texture_creator = canvas.texture_creator();

@@ -2,7 +2,8 @@ use crate::geometry::rect::Rect;
 use crate::geometry::vec2d::Vec2d;
 use crate::level::{DecoLayer, Decoration, LevelData};
 use crate::tiles::{self, TILE_SIZE};
-use sdl2::render::{Texture, WindowCanvas};
+use sdl2::pixels::Color;
+use sdl2::render::{BlendMode, Texture, WindowCanvas};
 use std::collections::{HashMap, HashSet};
 
 // How long each phase of a periodic tile (7/8) lasts
@@ -21,6 +22,9 @@ const PLATFORM_SPEED: f32 = 100.0;
 // How long a moving platform lingers after it collides and stops before it is
 // destroyed
 const PLATFORM_DESTROY_DELAY: f32 = 1.0;
+
+// Open exit doors pulse with a slow, soft breathing glow over this period.
+const EXIT_GLOW_PERIOD: f32 = 2.6;
 
 // Coins idle most of the time, then play a quick two-frame shimmer. The cycle
 // repeats every COIN_ANIM_INTERVAL seconds, with each extra sprite shown for
@@ -215,6 +219,7 @@ pub struct TileMap {
     original_path_blocks: Vec<MovingPlatform>, // Original path-block state for reset
     periodic_timer: f32,                     // Shared clock for periodic tiles (7/8)
     coin_timer: f32,                         // Shared clock for the coin shimmer animation
+    exit_glow_timer: f32,                    // Shared clock for open-exit soft glow pulse
     // Uncollected coins of each kind, cached so the per-frame door-open checks
     // don't rescan the grid. Kept in sync by collect_coins/reset.
     gold_coins: usize,
@@ -287,6 +292,7 @@ impl TileMap {
             original_path_blocks: Vec::new(),
             periodic_timer: 0.0,
             coin_timer: 0.0,
+            exit_glow_timer: 0.0,
             gold_coins,
             red_coins,
             triggered_death_tiles: HashSet::new(),
@@ -348,6 +354,7 @@ impl TileMap {
         self.path_blocks = self.original_path_blocks.clone();
         self.periodic_timer = 0.0;
         self.coin_timer = 0.0;
+        self.exit_glow_timer = 0.0;
         self.gold_coins = count_tiles(&self.tiles, tiles::COIN);
         self.red_coins = count_tiles(&self.tiles, tiles::RED_COIN);
         self.triggered_death_tiles.clear();
@@ -379,6 +386,7 @@ impl TileMap {
         self.update_moving_platforms(delta_time);
         self.update_path_blocks(delta_time);
         self.coin_timer = (self.coin_timer + delta_time) % COIN_ANIM_INTERVAL;
+        self.exit_glow_timer = (self.exit_glow_timer + delta_time) % EXIT_GLOW_PERIOD;
 
         // Advance coin-collection sparkles and drop them once both frames played
         let total = COIN_COLLECT_FRAME * COIN_COLLECT_SPRITES.len() as f32;
@@ -786,11 +794,16 @@ impl TileMap {
         camera_y: i32,
     ) {
         // Calculate which tiles are visible (both horizontally and vertically).
+        // Prefer `logical_size` over `output_size` so high-DPI 2x scaling still
+        // culls against the logical viewport rather than the physical drawable.
         let tile_size = TILE_SIZE as i32;
-        let (view_w, view_h) = canvas
-            .output_size()
-            .map(|(w, h)| (w as i32, h as i32))
-            .unwrap_or((crate::SCREEN_WIDTH as i32, crate::SCREEN_HEIGHT as i32));
+        let (view_w, view_h) = match canvas.logical_size() {
+            (w, h) if w > 0 && h > 0 => (w as i32, h as i32),
+            _ => canvas
+                .output_size()
+                .map(|(w, h)| (w as i32, h as i32))
+                .unwrap_or((crate::SCREEN_WIDTH as i32, crate::SCREEN_HEIGHT as i32)),
+        };
         let start_col = camera_x.div_euclid(tile_size).max(0) as usize;
         let end_col = ((camera_x + view_w).div_euclid(tile_size) + 1)
             .clamp(0, self.width as i32) as usize;
@@ -802,6 +815,10 @@ impl TileMap {
         // sprite: gold coins open the normal doors, red coins the secret ones.
         let doors_open = self.doors_open();
         let secret_doors_open = self.secret_doors_open();
+        // Open exit doors are drawn right after the base tile pass so their
+        // soft outer halo can spill onto neighbouring tiles (such as the floor
+        // beneath the threshold) without being clipped by later tiles in the loop.
+        let mut open_exits: Vec<(sdl2::rect::Rect, u32)> = Vec::new();
 
         for row in start_row..end_row {
             for col in start_col..end_col {
@@ -828,6 +845,11 @@ impl TileMap {
                     TILE_SIZE as u32,
                 );
 
+                if sprite_id == tiles::EXIT_OPEN || sprite_id == tiles::SECRET_EXIT_OPEN {
+                    open_exits.push((dst_rect, sprite_id));
+                    continue;
+                }
+
                 if sprite_id == tiles::CAPE {
                     tiles::draw_cape(canvas, dst_rect);
                     continue;
@@ -850,6 +872,10 @@ impl TileMap {
 
                 let _ = canvas.copy(texture, Some(self.sprite_rect(sprite)), Some(dst_rect));
             }
+        }
+
+        if !open_exits.is_empty() {
+            self.render_open_exits(canvas, texture, &open_exits);
         }
 
         // Background decorations draw on top of the base tile grid but beneath
@@ -970,6 +996,167 @@ impl TileMap {
         }
     }
 
+    /// Smooth 0..=1 breathing phase for the soft glow around open exit doors.
+    fn exit_glow_pulse(&self) -> f32 {
+        0.5 - 0.5 * (self.exit_glow_timer * std::f32::consts::TAU / EXIT_GLOW_PERIOD).cos()
+    }
+
+    /// Fill an arched silhouette matching the exit door sprite in tilemap.png
+    /// (body x in 6..34, elliptical arch from y=3..11, base at y=40), expanded
+    /// outward by `expand` pixels (or inset when negative) and extended below
+    /// the threshold by `bottom_pad` pixels with softly rounded bottom corners.
+    fn fill_door_arch(
+        canvas: &mut WindowCanvas,
+        ox: i32,
+        oy: i32,
+        expand: f32,
+        bottom_pad: i32,
+        color: Color,
+    ) {
+        if color.a == 0 {
+            return;
+        }
+        canvas.set_draw_color(color);
+
+        let arch_y = 11i32;
+        let rx = 14.0 + expand;
+        let ry = 8.0 + expand;
+        if rx <= 0.5 || ry <= 0.5 {
+            return;
+        }
+
+        let top_y = (arch_y as f32 - ry).floor() as i32;
+        for ly in top_y..arch_y {
+            let dy = (arch_y as f32 - (ly as f32 + 0.5)) / ry;
+            if dy >= 1.0 {
+                continue;
+            }
+            let half_w = (rx * (1.0 - dy * dy).sqrt()).round() as i32;
+            if half_w > 0 {
+                let _ = canvas.fill_rect(sdl2::rect::Rect::new(
+                    ox + 20 - half_w,
+                    oy + ly,
+                    (half_w * 2) as u32,
+                    1,
+                ));
+            }
+        }
+
+        let left = (20.0 - rx).round() as i32;
+        let right = (20.0 + rx).round() as i32;
+        let body_bottom = if bottom_pad > 0 { 40 } else { 40 + bottom_pad };
+        if right > left && body_bottom > arch_y {
+            let _ = canvas.fill_rect(sdl2::rect::Rect::new(
+                ox + left,
+                oy + arch_y,
+                (right - left) as u32,
+                (body_bottom - arch_y) as u32,
+            ));
+        }
+
+        // Taper the light spilling onto the floor bricks below the threshold so
+        // the bottom corners fade softly instead of ending in a hard rectangle.
+        if bottom_pad > 0 {
+            let corner_radius = expand.max(0.0);
+            for i in 0..bottom_pad {
+                let t = (i as f32 + 0.5) / bottom_pad as f32;
+                let inset = (corner_radius * (1.0 - (1.0 - t * t).sqrt())).round() as i32;
+                let row_left = left + inset;
+                let row_right = right - inset;
+                if row_right > row_left {
+                    let _ = canvas.fill_rect(sdl2::rect::Rect::new(
+                        ox + row_left,
+                        oy + 40 + i,
+                        (row_right - row_left) as u32,
+                        1,
+                    ));
+                }
+            }
+        }
+    }
+
+    /// Render open exit doors with a soft, gently pulsing glow: concentric
+    /// arched outer halo shells behind the crisp door frame, plus a subtle
+    /// matching radiance inside the open doorway.
+    fn render_open_exits(
+        &self,
+        canvas: &mut WindowCanvas,
+        texture: &Texture,
+        open_exits: &[(sdl2::rect::Rect, u32)],
+    ) {
+        let pulse = self.exit_glow_pulse();
+        // Always softly glowing even at the trough (and in the static editor).
+        let strength = 0.65 + 0.35 * pulse;
+        let breathe = 1.5 * pulse;
+        let prev_blend = canvas.blend_mode();
+
+        struct GlowPalette {
+            outer_blend: (u8, u8, u8),
+            outer_add: (u8, u8, u8),
+            inner_add: (u8, u8, u8),
+        }
+
+        let glow_palette = |sprite_id: u32| -> GlowPalette {
+            if sprite_id == tiles::SECRET_EXIT_OPEN {
+                GlowPalette {
+                    outer_blend: (255, 45, 118),
+                    outer_add: (255, 65, 138),
+                    inner_add: (255, 50, 125),
+                }
+            } else {
+                GlowPalette {
+                    outer_blend: (255, 222, 80),
+                    outer_add: (255, 228, 105),
+                    inner_add: (255, 232, 120),
+                }
+            }
+        };
+
+        // 1. Outer soft halos behind all open doors so neighbouring door frames
+        // stay crisp if two doors sit side by side.
+        const OUTER_RADII: [f32; 7] = [10.0, 8.5, 7.0, 5.5, 4.0, 2.5, 1.2];
+        for &(dst_rect, sprite_id) in open_exits {
+            let palette = glow_palette(sprite_id);
+            let (br, bg, bb) = palette.outer_blend;
+            let (ar, ag, ab) = palette.outer_add;
+            let ox = dst_rect.x();
+            let oy = dst_rect.y();
+            for (i, &rad) in OUTER_RADII.iter().enumerate() {
+                let frac = i as f32 / OUTER_RADII.len() as f32;
+                let r_eff = rad + breathe * (0.4 + 0.6 * (1.0 - frac));
+                let t = (i + 1) as f32 / OUTER_RADII.len() as f32;
+                let a_blend = ((5.0 + 8.0 * t) * strength).round().clamp(0.0, 255.0) as u8;
+                let a_add = ((7.0 + 12.0 * t) * strength).round().clamp(0.0, 255.0) as u8;
+                let bpad = (r_eff * 0.45).round() as i32;
+
+                canvas.set_blend_mode(BlendMode::Blend);
+                Self::fill_door_arch(canvas, ox, oy, r_eff, bpad, Color::RGBA(br, bg, bb, a_blend));
+                canvas.set_blend_mode(BlendMode::Add);
+                Self::fill_door_arch(canvas, ox, oy, r_eff, bpad, Color::RGBA(ar, ag, ab, a_add));
+            }
+        }
+
+        // 2. Crisp open door sprites on top of the outer halo, followed by a
+        // soft inner radiance inside the dark doorway opening.
+        const INNER_LAYERS: [(f32, i32, f32); 3] =
+            [(-3.0, -2, 13.0), (-4.5, -3, 11.0), (-6.5, -5, 9.0)];
+        for &(dst_rect, sprite_id) in open_exits {
+            let sprite = tiles::tile_src_xy(sprite_id);
+            let _ = canvas.copy(texture, Some(self.sprite_rect(sprite)), Some(dst_rect));
+
+            let (ir, ig, ib) = glow_palette(sprite_id).inner_add;
+            let ox = dst_rect.x();
+            let oy = dst_rect.y();
+            canvas.set_blend_mode(BlendMode::Add);
+            for &(expand, bpad, base_alpha) in &INNER_LAYERS {
+                let a = (base_alpha * strength).round().clamp(0.0, 255.0) as u8;
+                Self::fill_door_arch(canvas, ox, oy, expand, bpad, Color::RGBA(ir, ig, ib, a));
+            }
+        }
+
+        canvas.set_blend_mode(prev_blend);
+    }
+
     /// Draw every decoration on the given layer at its pixel position.
     fn render_decorations(
         &self,
@@ -1059,5 +1246,30 @@ mod tests {
         assert_eq!(map.decorations, level.decorations);
         // Decorations are render-only: the tile grid is unaffected.
         assert_eq!(map.tiles, vec![vec![0, 0], vec![1, 1]]);
+    }
+
+    #[test]
+    fn exit_glow_pulse_breathes_smoothly_and_resets() {
+        let level = LevelData::parse("exit: 1,0 -> next\n\nPE\n11").unwrap();
+        let mut map = TileMap::from_level(&level);
+        assert!(map.doors_open());
+        assert!(map.exit_glow_pulse().abs() < 1e-4, "starts at trough");
+
+        map.update(EXIT_GLOW_PERIOD / 2.0);
+        assert!(
+            (map.exit_glow_pulse() - 1.0).abs() < 1e-4,
+            "reaches peak at half period"
+        );
+
+        map.update(EXIT_GLOW_PERIOD / 2.0);
+        assert!(
+            map.exit_glow_pulse().abs() < 1e-4,
+            "returns to trough after one full period"
+        );
+
+        map.update(EXIT_GLOW_PERIOD / 4.0);
+        assert!(map.exit_glow_pulse() > 0.4);
+        map.reset();
+        assert!(map.exit_glow_pulse().abs() < 1e-4, "reset zeroes glow clock");
     }
 }

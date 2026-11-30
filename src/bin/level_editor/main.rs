@@ -44,6 +44,7 @@ use sdl2::keyboard::{Keycode, Mod};
 use sdl2::mouse::MouseButton;
 use sdl2::pixels::Color;
 
+use rustgame::display;
 use rustgame::level;
 use rustgame::texture::load_png_texture;
 use rustgame::tiles;
@@ -58,7 +59,28 @@ use editor::{Document, Editor, Mode, UICommand, key_command};
 use layout::{TILE_AREA_TOP, VIEW_HEIGHT, VIEW_WIDTH};
 use tools::Tool;
 
+fn parse_scale_flag() -> Result<Option<u32>, String> {
+    let mut args = std::env::args().skip(1);
+    let mut scale = None;
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--scale" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--scale requires a factor (1 or 2)".to_string())?;
+                scale = Some(display::parse_scale_arg(&val)?);
+            }
+            other => {
+                return Err(format!("unknown argument '{other}' (expected --scale <1|2>)"));
+            }
+        }
+    }
+    Ok(scale)
+}
+
 fn main() -> Result<(), String> {
+    let scale = parse_scale_flag()?;
+
     let docs: Vec<Document> = level::load_dir_entries("levels")?
         .into_iter()
         .map(|(path, level)| Document {
@@ -94,23 +116,23 @@ fn main() -> Result<(), String> {
 
     print_controls();
 
+    display::configure_dpi_hints();
+
     let sdl_context = sdl2::init()?;
     let video_subsystem = sdl_context.video()?;
 
-    let window = video_subsystem
-        .window("Level Editor", VIEW_WIDTH, VIEW_HEIGHT)
-        .position_centered()
-        .build()
-        .map_err(|e| e.to_string())?;
-
     // See the matching comment in the game's `main`: vsync stops tearing and
-    // paces the loop against the display instead of a free-running timer.
-    let mut canvas = window
-        .into_canvas()
-        .accelerated()
-        .present_vsync()
-        .build()
-        .map_err(|e| e.to_string())?;
+    // paces the loop against the display instead of a free-running timer, and
+    // `create_window_and_canvas` handles crisp 1x1 -> 2x2 scaling on high-DPI
+    // screens (SDL's logical size also scales mouse events back to 1x coords).
+    let mut canvas = display::create_window_and_canvas(
+        &video_subsystem,
+        "Level Editor",
+        VIEW_WIDTH,
+        VIEW_HEIGHT,
+        true,
+        scale,
+    )?;
 
     canvas.set_blend_mode(sdl2::render::BlendMode::Blend);
 

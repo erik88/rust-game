@@ -69,25 +69,24 @@ impl TestRunner {
 
     /// Create a new test runner with visualization enabled
     fn new_visualized(engine: GameEngine) -> Self {
+        use rustgame::display;
         use rustgame::texture::load_png_texture;
+
+        display::configure_dpi_hints();
 
         // Initialize SDL2
         let sdl_context = sdl2::init().expect("Failed to initialize SDL2");
         let video_subsystem = sdl_context.video().expect("Failed to get video subsystem");
 
-        // Create a window
-        let window = video_subsystem
-            .window("Test Visualization", SCREEN_WIDTH, SCREEN_HEIGHT)
-            .position_centered()
-            .build()
-            .expect("Failed to create window");
-
-        // Create a canvas for rendering
-        let canvas = window
-            .into_canvas()
-            .accelerated()
-            .build()
-            .expect("Failed to create canvas");
+        let canvas = display::create_window_and_canvas(
+            &video_subsystem,
+            "Test Visualization",
+            SCREEN_WIDTH,
+            SCREEN_HEIGHT,
+            false,
+            None,
+        )
+        .expect("Failed to create window/canvas");
 
         // Get the texture creator
         let texture_creator = canvas.texture_creator();

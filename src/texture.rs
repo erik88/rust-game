@@ -8,7 +8,7 @@
 //! `load_texture`, so rendering is unchanged.
 
 use sdl2::pixels::PixelFormatEnum;
-use sdl2::render::{Texture, TextureCreator};
+use sdl2::render::{ScaleMode, Texture, TextureCreator};
 use sdl2::surface::Surface;
 
 /// Decode the PNG at `path` and upload it to a GPU texture owned by `creator`.
@@ -56,7 +56,10 @@ pub fn load_png_texture<'a, T>(
         PixelFormatEnum::RGBA32,
     )?;
 
-    creator
+    let mut texture = creator
         .create_texture_from_surface(&surface)
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    // Crisp 1x1 -> 2x2 pixel doubling on high-DPI displays.
+    texture.set_scale_mode(ScaleMode::Nearest);
+    Ok(texture)
 }
