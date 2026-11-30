@@ -31,25 +31,26 @@ pub fn load_png_texture<'a, T>(
     }
 
     // Normalise to 32-bit RGBA so we can use a single SDL pixel format. The png
-    // crate yields bytes in R,G,B,A memory order; on little-endian targets
-    // (x86-64, our only targets) that maps to SDL's ABGR8888.
-    let rgba: Vec<u8> = match info.color_type {
+    // crate yields bytes in R,G,B,A memory order, which matches SDL's
+    // endian-independent RGBA32 format on all platforms.
+    let mut rgba: Vec<u8> = match info.color_type {
         png::ColorType::Rgba => data,
         png::ColorType::Rgb => data
-            .chunks_exact(3)
+            .as_chunks::<3>()
+            .0
+            .iter()
             .flat_map(|p| [p[0], p[1], p[2], 0xff])
             .collect(),
         other => return Err(format!("{path}: unsupported PNG color type {other:?}")),
     };
 
     let pitch = info.width * 4;
-    let mut rgba = rgba;
     let surface = Surface::from_data(
         &mut rgba,
         info.width,
         info.height,
         pitch,
-        PixelFormatEnum::ABGR8888,
+        PixelFormatEnum::RGBA32,
     )?;
 
     creator

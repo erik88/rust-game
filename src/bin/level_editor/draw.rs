@@ -6,22 +6,45 @@ use sdl2::pixels::Color;
 use sdl2::rect::Rect;
 use sdl2::render::{Texture, WindowCanvas};
 
-use rustgamex::font;
-use rustgamex::level::{DecoLayer, LevelData};
-use rustgamex::player::{PLAYER_HEIGHT, PLAYER_WIDTH};
-use rustgamex::tilemap::TileMap;
-use rustgamex::tiles::{self, TILE_SIZE, TilePos};
+use crate::font;
+use rustgame::level::{DecoLayer, LevelData};
+use rustgame::player::{PLAYER_HEIGHT, PLAYER_WIDTH};
+use rustgame::tilemap::TileMap;
+use rustgame::tiles::{self, TILE_SIZE, TilePos};
 
 use crate::editor::{Document, Mode, Overlay};
 use crate::layout::{
-    BLOCK_BTN, BTN_H, BTN_Y, ButtonRect, DECO_BTN, EXIT_BTN, EXIT_DEST_BTN, HUD_HEIGHT,
-    HUD_MARGIN_X, HUD_TOP, LEVELS_BTN, NORMAL_BTN, OVERLAY_PAD, OVERLAY_ROW_H, OVERLAY_TITLE_H,
+    BLOCK_BTN, BTN_H, BTN_Y, ButtonRect, DECO_BTN, EXIT_BTN, HUD_HEIGHT, HUD_MARGIN_X, HUD_TOP,
+    LEVELS_BTN, MAX_OVERLAY_ROWS, NORMAL_BTN, OVERLAY_PAD, OVERLAY_ROW_H, OVERLAY_TITLE_H,
     PATH_LOOP_BTN, PATH_NEW_BTN, PICKER_CELL, PICKER_H, PICKER_ROWS, PICKER_W, PICKER_X, PICKER_Y,
     PLAY_BTN, RESIZE_BOT_BTN, RESIZE_LEFT_BTN, RESIZE_RIGHT_BTN, RESIZE_TOP_BTN, SELECT_BTN, SLOT,
-    SLOT_PAD, TILE_AREA_TOP, TOP_BAR_HEIGHT, VIEW_HEIGHT, VIEW_WIDTH, cursor_tile_i, overlay_rect,
+    SLOT_PAD, TILE_AREA_TOP, TOP_BAR_HEIGHT, VIEW_HEIGHT, VIEW_WIDTH, cursor_tile_i,
+    exit_dest_btn, in_deco_picker, overlay_rect, overlay_visible_rows,
 };
 use crate::select::{SelectDrag, Selection, clamp_move_target};
 use crate::tools::Tool;
+
+/// Temporarily clip drawing to the play area (between top toolbar and bottom HUD).
+fn with_play_area_clip(canvas: &mut WindowCanvas, f: impl FnOnce(&mut WindowCanvas)) {
+    let prev_clip = canvas.clip_rect();
+    canvas.set_clip_rect(Rect::new(
+        0,
+        TILE_AREA_TOP,
+        VIEW_WIDTH,
+        (HUD_TOP - TILE_AREA_TOP) as u32,
+    ));
+    f(canvas);
+    canvas.set_clip_rect(prev_clip);
+}
+
+/// Draw a filled button box with a 1px border.
+fn draw_button_frame(canvas: &mut WindowCanvas, b: ButtonRect, fill: Color, border: Color) {
+    let r = b.rect();
+    canvas.set_draw_color(fill);
+    let _ = canvas.fill_rect(r);
+    canvas.set_draw_color(border);
+    let _ = canvas.draw_rect(r);
+}
 
 pub fn draw_grid(canvas: &mut WindowCanvas, tilemap: &TileMap, camera_x: i32, camera_y: i32) {
     canvas.set_draw_color(Color::RGBA(255, 255, 255, 60));
@@ -54,25 +77,20 @@ pub fn draw_hover(
     canvas: &mut WindowCanvas,
     tilemap: &TileMap,
     mouse: (i32, i32),
+    deco_mode: bool,
     camera_x: i32,
     camera_y: i32,
 ) {
-    let (mx, my) = mouse;
-    if !(TILE_AREA_TOP..HUD_TOP).contains(&my) {
+    if deco_mode && in_deco_picker(mouse.0, mouse.1) {
+        return;
+    }
+    let Some((tx, ty)) = cursor_tile_i(mouse, camera_x, camera_y) else {
+        return;
+    };
+    if tx >= tilemap.width as i32 || ty >= tilemap.height as i32 {
         return;
     }
     let size = TILE_SIZE as i32;
-    let world_x = mx + camera_x;
-    // camera_y here is camera_yi - TILE_AREA_TOP, so world tile coords use it directly.
-    let world_y = my + camera_y;
-    if world_x < 0 || world_y < TILE_AREA_TOP {
-        return;
-    }
-    let tx = world_x / size;
-    let ty = world_y / size;
-    if tx >= tilemap.width as i32 || ty >= tilemap.height as i32 || ty < 0 {
-        return;
-    }
     canvas.set_draw_color(Color::RGB(255, 235, 90));
     let _ = canvas.draw_rect(Rect::new(
         tx * size - camera_x,
@@ -103,74 +121,66 @@ pub fn draw_selection(
         return;
     };
     let size = TILE_SIZE as i32;
-    let prev_clip = canvas.clip_rect();
-    canvas.set_clip_rect(Rect::new(
-        0,
-        TILE_AREA_TOP,
-        VIEW_WIDTH,
-        (HUD_TOP - TILE_AREA_TOP) as u32,
-    ));
-
-    let rect_for = |min: TilePos, w: usize, h: usize| {
-        Rect::new(
-            min.0 as i32 * size - camera_x,
-            min.1 as i32 * size - camera_y,
-            (w * TILE_SIZE as usize) as u32,
-            (h * TILE_SIZE as usize) as u32,
-        )
-    };
-
-    let r = rect_for(sel.min, sel.width(), sel.height());
-    canvas.set_draw_color(Color::RGBA(90, 170, 255, 60));
-    let _ = canvas.fill_rect(r);
-    canvas.set_draw_color(Color::RGB(120, 200, 255));
-    let _ = canvas.draw_rect(r);
-
-    // While dragging the block, show where it will land.
-    if let Some(SelectDrag::Move { grab, copy }) = select_drag
-        && let Some(cursor) = cursor_tile_i(mouse, camera_x, camera_y)
-    {
-        let target = clamp_move_target(level.width(), level.height(), sel, grab, cursor);
-
-        // Render the picked-up tiles at 50% transparency at the drop location so
-        // you can see exactly what is being placed.
-        tilemap_texture.set_alpha_mod(128);
-        for r in 0..sel.height() {
-            for c in 0..sel.width() {
-                let tile = level.tiles[sel.min.1 + r][sel.min.0 + c];
-                if tile == tiles::EMPTY {
-                    continue;
-                }
-                let (sx, sy) = tiles::tile_src_xy(tile);
-                let src = Rect::new(sx, sy, TILE_SIZE as u32, TILE_SIZE as u32);
-                let dst = Rect::new(
-                    (target.0 + c) as i32 * size - camera_x,
-                    (target.1 + r) as i32 * size - camera_y,
-                    TILE_SIZE as u32,
-                    TILE_SIZE as u32,
-                );
-                let _ = canvas.copy(tilemap_texture, Some(src), Some(dst));
-            }
-        }
-        tilemap_texture.set_alpha_mod(255);
-
-        let pr = rect_for(target, sel.width(), sel.height());
-        let color = if copy {
-            Color::RGB(120, 235, 140)
-        } else {
-            Color::RGB(255, 235, 90)
+    with_play_area_clip(canvas, |canvas| {
+        let rect_for = |min: TilePos, w: usize, h: usize| {
+            Rect::new(
+                min.0 as i32 * size - camera_x,
+                min.1 as i32 * size - camera_y,
+                (w * TILE_SIZE as usize) as u32,
+                (h * TILE_SIZE as usize) as u32,
+            )
         };
-        canvas.set_draw_color(color);
-        let _ = canvas.draw_rect(pr);
-        let _ = canvas.draw_rect(Rect::new(
-            pr.x() + 1,
-            pr.y() + 1,
-            pr.width().saturating_sub(2),
-            pr.height().saturating_sub(2),
-        ));
-    }
 
-    canvas.set_clip_rect(prev_clip);
+        let r = rect_for(sel.min, sel.width(), sel.height());
+        canvas.set_draw_color(Color::RGBA(90, 170, 255, 60));
+        let _ = canvas.fill_rect(r);
+        canvas.set_draw_color(Color::RGB(120, 200, 255));
+        let _ = canvas.draw_rect(r);
+
+        // While dragging the block, show where it will land.
+        if let Some(SelectDrag::Move { grab, copy }) = select_drag
+            && let Some(cursor) = cursor_tile_i(mouse, camera_x, camera_y)
+        {
+            let target = clamp_move_target(level.width(), level.height(), sel, grab, cursor);
+
+            // Render the picked-up tiles at 50% transparency at the drop location so
+            // you can see exactly what is being placed.
+            tilemap_texture.set_alpha_mod(128);
+            for r in 0..sel.height() {
+                for c in 0..sel.width() {
+                    let tile = level.tiles[sel.min.1 + r][sel.min.0 + c];
+                    if tile == tiles::EMPTY {
+                        continue;
+                    }
+                    let (sx, sy) = tiles::tile_src_xy(tile);
+                    let src = Rect::new(sx, sy, TILE_SIZE as u32, TILE_SIZE as u32);
+                    let dst = Rect::new(
+                        (target.0 + c) as i32 * size - camera_x,
+                        (target.1 + r) as i32 * size - camera_y,
+                        TILE_SIZE as u32,
+                        TILE_SIZE as u32,
+                    );
+                    let _ = canvas.copy(tilemap_texture, Some(src), Some(dst));
+                }
+            }
+            tilemap_texture.set_alpha_mod(255);
+
+            let pr = rect_for(target, sel.width(), sel.height());
+            let color = if copy {
+                Color::RGB(120, 235, 140)
+            } else {
+                Color::RGB(255, 235, 90)
+            };
+            canvas.set_draw_color(color);
+            let _ = canvas.draw_rect(pr);
+            let _ = canvas.draw_rect(Rect::new(
+                pr.x() + 1,
+                pr.y() + 1,
+                pr.width().saturating_sub(2),
+                pr.height().saturating_sub(2),
+            ));
+        }
+    });
 }
 
 /// Draw the path-block overlay: each block's control points joined by lines,
@@ -188,15 +198,6 @@ pub fn draw_paths(
         return;
     }
     let size = TILE_SIZE as i32;
-    // Keep the overlay inside the play area so lines never bleed into the bars.
-    let prev_clip = canvas.clip_rect();
-    canvas.set_clip_rect(Rect::new(
-        0,
-        TILE_AREA_TOP,
-        VIEW_WIDTH,
-        (HUD_TOP - TILE_AREA_TOP) as u32,
-    ));
-
     let alpha = if path_mode { 235 } else { 110 };
     let center = |pt: TilePos| -> (i32, i32) {
         (
@@ -205,42 +206,42 @@ pub fn draw_paths(
         )
     };
 
-    for (b, block) in level.path_blocks.iter().enumerate() {
-        let is_active = path_mode && active_block == Some(b);
-        let line_color = if is_active {
-            Color::RGBA(255, 235, 90, alpha)
-        } else {
-            Color::RGBA(100, 200, 235, alpha)
-        };
-
-        // Segments between consecutive points (plus the closing wrap if looped).
-        let n = block.points.len();
-        let last_seg = if block.closed { n } else { n.saturating_sub(1) };
-        for i in 0..last_seg {
-            let a = center(block.points[i]);
-            let c = center(block.points[(i + 1) % n]);
-            canvas.set_draw_color(line_color);
-            draw_thick_line(canvas, a, c);
-            if path_mode {
-                draw_seg_arrow(canvas, a, c, line_color);
-            }
-        }
-
-        // Control points: the start (index 0, the resting position) is a larger
-        // green dot; the rest are smaller dots in the block's colour.
-        for (i, &pt) in block.points.iter().enumerate() {
-            let (px, py) = center(pt);
-            if i == 0 {
-                canvas.set_draw_color(Color::RGBA(90, 220, 120, alpha));
-                fill_circle(canvas, px, py, 6);
+    with_play_area_clip(canvas, |canvas| {
+        for (b, block) in level.path_blocks.iter().enumerate() {
+            let is_active = path_mode && active_block == Some(b);
+            let line_color = if is_active {
+                Color::RGBA(255, 235, 90, alpha)
             } else {
+                Color::RGBA(100, 200, 235, alpha)
+            };
+
+            // Segments between consecutive points (plus the closing wrap if looped).
+            let n = block.points.len();
+            let last_seg = if block.closed { n } else { n.saturating_sub(1) };
+            for i in 0..last_seg {
+                let a = center(block.points[i]);
+                let c = center(block.points[(i + 1) % n]);
                 canvas.set_draw_color(line_color);
-                fill_circle(canvas, px, py, 4);
+                draw_thick_line(canvas, a, c);
+                if path_mode {
+                    draw_seg_arrow(canvas, a, c, line_color);
+                }
+            }
+
+            // Control points: the start (index 0, the resting position) is a larger
+            // green dot; the rest are smaller dots in the block's colour.
+            for (i, &pt) in block.points.iter().enumerate() {
+                let (px, py) = center(pt);
+                if i == 0 {
+                    canvas.set_draw_color(Color::RGBA(90, 220, 120, alpha));
+                    fill_circle(canvas, px, py, 6);
+                } else {
+                    canvas.set_draw_color(line_color);
+                    fill_circle(canvas, px, py, 4);
+                }
             }
         }
-    }
-
-    canvas.set_clip_rect(prev_clip);
+    });
 }
 
 /// Mark every decoration with a corner-bracket outline so its render-only sprite
@@ -260,39 +261,30 @@ pub fn draw_decorations(
     if level.decorations.is_empty() {
         return;
     }
-    // Keep the overlay inside the play area so brackets never bleed into the bars.
-    let prev_clip = canvas.clip_rect();
-    canvas.set_clip_rect(Rect::new(
-        0,
-        TILE_AREA_TOP,
-        VIEW_WIDTH,
-        (HUD_TOP - TILE_AREA_TOP) as u32,
-    ));
-
     let size = TILE_SIZE as i32;
-    for deco in &level.decorations {
-        // The active layer reads brightest; the inactive layer is dimmer; both
-        // fade further when not in deco mode.
-        let alpha = if !deco_mode {
-            170
-        } else if deco.layer == active_layer {
-            255
-        } else {
-            200
-        };
-        // Magenta (background) vs orange (foreground) both read distinctly from
-        // the path overlay (yellow/cyan) and the hover highlight (yellow).
-        let color = match deco.layer {
-            DecoLayer::Background => Color::RGBA(255, 80, 245, alpha),
-            DecoLayer::Foreground => Color::RGBA(255, 170, 40, alpha),
-        };
-        canvas.set_draw_color(color);
-        let x = deco.x as i32 - camera_x;
-        let y = deco.y as i32 - camera_y;
-        draw_corner_brackets(canvas, x, y, size);
-    }
-
-    canvas.set_clip_rect(prev_clip);
+    with_play_area_clip(canvas, |canvas| {
+        for deco in &level.decorations {
+            // The active layer reads brightest; the inactive layer is dimmer; both
+            // fade further when not in deco mode.
+            let alpha = if !deco_mode {
+                170
+            } else if deco.layer == active_layer {
+                255
+            } else {
+                200
+            };
+            // Magenta (background) vs orange (foreground) both read distinctly from
+            // the path overlay (yellow/cyan) and the hover highlight (yellow).
+            let color = match deco.layer {
+                DecoLayer::Background => Color::RGBA(255, 80, 245, alpha),
+                DecoLayer::Foreground => Color::RGBA(255, 170, 40, alpha),
+            };
+            canvas.set_draw_color(color);
+            let x = deco.x as i32 - camera_x;
+            let y = deco.y as i32 - camera_y;
+            draw_corner_brackets(canvas, x, y, size);
+        }
+    });
 }
 
 /// Draw a bold L-shaped bracket at each corner of the `size`x`size` cell at
@@ -411,19 +403,20 @@ pub fn draw_path_menu(
 ) {
     // --- New-block button ---
     let nb = PATH_NEW_BTN;
-    let nr = nb.rect();
-    canvas.set_draw_color(if start_new {
-        Color::RGB(40, 70, 50)
-    } else {
-        Color::RGB(45, 45, 58)
-    });
-    let _ = canvas.fill_rect(nr);
-    canvas.set_draw_color(if start_new {
-        Color::RGB(120, 220, 150)
-    } else {
-        Color::RGB(90, 130, 100)
-    });
-    let _ = canvas.draw_rect(nr);
+    draw_button_frame(
+        canvas,
+        nb,
+        if start_new {
+            Color::RGB(40, 70, 50)
+        } else {
+            Color::RGB(45, 45, 58)
+        },
+        if start_new {
+            Color::RGB(120, 220, 150)
+        } else {
+            Color::RGB(90, 130, 100)
+        },
+    );
 
     // Glyph: a short two-segment path with node dots, plus a `+` marking "add".
     let nglyph = if start_new {
@@ -460,21 +453,22 @@ pub fn draw_path_menu(
     let has_active = closed.is_some();
 
     let b = PATH_LOOP_BTN;
-    let r = b.rect();
-    canvas.set_draw_color(if lit {
-        Color::RGB(80, 75, 40)
-    } else {
-        Color::RGB(45, 45, 58)
-    });
-    let _ = canvas.fill_rect(r);
-    canvas.set_draw_color(if lit {
-        Color::RGB(255, 235, 90)
-    } else if has_active {
-        Color::RGB(100, 200, 235)
-    } else {
-        Color::RGB(80, 80, 100)
-    });
-    let _ = canvas.draw_rect(r);
+    draw_button_frame(
+        canvas,
+        b,
+        if lit {
+            Color::RGB(80, 75, 40)
+        } else {
+            Color::RGB(45, 45, 58)
+        },
+        if lit {
+            Color::RGB(255, 235, 90)
+        } else if has_active {
+            Color::RGB(100, 200, 235)
+        } else {
+            Color::RGB(80, 80, 100)
+        },
+    );
 
     // Loop glyph: top, left and bottom edges of a small rectangle are always
     // drawn; the right edge is only closed when the active block is a loop.
@@ -508,19 +502,20 @@ pub fn draw_path_menu(
 
 /// Draw a rectangular button with a centred text label, lit yellow when active.
 fn draw_text_button(canvas: &mut WindowCanvas, b: ButtonRect, label: &str, active: bool) {
-    let r = b.rect();
-    canvas.set_draw_color(if active {
-        Color::RGB(80, 75, 40)
-    } else {
-        Color::RGB(50, 50, 65)
-    });
-    let _ = canvas.fill_rect(r);
-    canvas.set_draw_color(if active {
-        Color::RGB(255, 235, 90)
-    } else {
-        Color::RGB(90, 90, 110)
-    });
-    let _ = canvas.draw_rect(r);
+    draw_button_frame(
+        canvas,
+        b,
+        if active {
+            Color::RGB(80, 75, 40)
+        } else {
+            Color::RGB(50, 50, 65)
+        },
+        if active {
+            Color::RGB(255, 235, 90)
+        } else {
+            Color::RGB(90, 90, 110)
+        },
+    );
     let tx = b.x + (b.w as i32 - font::text_width(label, 1)) / 2;
     let ty = b.y + (b.h as i32 - font::line_height(1)) / 2;
     let color = if active {
@@ -541,50 +536,44 @@ pub fn draw_exits(
     camera_x: i32,
     camera_y: i32,
 ) {
-    let prev_clip = canvas.clip_rect();
-    canvas.set_clip_rect(Rect::new(
-        0,
-        TILE_AREA_TOP,
-        VIEW_WIDTH,
-        (HUD_TOP - TILE_AREA_TOP) as u32,
-    ));
     let size = TILE_SIZE as i32;
-    for exit in &level.exits {
-        let (tx, ty) = exit.tile;
-        let is_sel = selected == Some(exit.tile);
-        let secret = level.tiles[ty][tx] == tiles::SECRET_EXIT;
-        let x = tx as i32 * size - camera_x;
-        let y = ty as i32 * size - camera_y;
-        let color = if is_sel {
-            Color::RGB(255, 235, 90)
-        } else if secret {
-            Color::RGB(220, 90, 220)
-        } else {
-            Color::RGB(90, 200, 235)
-        };
-        canvas.set_draw_color(color);
-        draw_corner_brackets(canvas, x, y, size);
+    with_play_area_clip(canvas, |canvas| {
+        for exit in &level.exits {
+            let (tx, ty) = exit.tile;
+            let is_sel = selected == Some(exit.tile);
+            let secret = level.tiles[ty][tx] == tiles::SECRET_EXIT;
+            let x = tx as i32 * size - camera_x;
+            let y = ty as i32 * size - camera_y;
+            let color = if is_sel {
+                Color::RGB(255, 235, 90)
+            } else if secret {
+                Color::RGB(220, 90, 220)
+            } else {
+                Color::RGB(90, 200, 235)
+            };
+            canvas.set_draw_color(color);
+            draw_corner_brackets(canvas, x, y, size);
 
-        // Destination label on a dark plate, just below the door.
-        let label = format!("-> {}", exit.dest);
-        let w = font::text_width(&label, 1);
-        let lx = x + (size - w) / 2;
-        let ly = y + size + 3;
-        canvas.set_draw_color(Color::RGBA(0, 0, 0, 160));
-        let _ = canvas.fill_rect(Rect::new(
-            lx - 2,
-            ly - 1,
-            (w + 4) as u32,
-            (font::line_height(1) + 2) as u32,
-        ));
-        let text_color = if is_sel {
-            Color::RGB(255, 235, 90)
-        } else {
-            Color::RGB(220, 220, 232)
-        };
-        font::draw_text(canvas, lx, ly, &label, text_color, 1);
-    }
-    canvas.set_clip_rect(prev_clip);
+            // Destination label on a dark plate, just below the door.
+            let label = format!("-> {}", exit.dest);
+            let w = font::text_width(&label, 1);
+            let lx = x + (size - w) / 2;
+            let ly = y + size + 3;
+            canvas.set_draw_color(Color::RGBA(0, 0, 0, 160));
+            let _ = canvas.fill_rect(Rect::new(
+                lx - 2,
+                ly - 1,
+                (w + 4) as u32,
+                (font::line_height(1) + 2) as u32,
+            ));
+            let text_color = if is_sel {
+                Color::RGB(255, 235, 90)
+            } else {
+                Color::RGB(220, 220, 232)
+            };
+            font::draw_text(canvas, lx, ly, &label, text_color, 1);
+        }
+    });
 }
 
 /// Draw the Exit-mode HUD: the exit tool palette (doors + coins) on the left, a
@@ -613,13 +602,14 @@ pub fn draw_exit_menu(
         .and_then(|t| level.exits.iter().find(|e| e.tile == t))
         .map(|e| e.dest.as_str());
 
-    draw_text_button(canvas, EXIT_DEST_BTN, "Set dest", selected.is_some());
+    let dest_btn = exit_dest_btn(palette.len());
+    draw_text_button(canvas, dest_btn, "Set dest", selected.is_some());
 
     let msg = match dest {
         Some(d) => format!("{} door -> {}", if secret { "secret" } else { "normal" }, d),
         None => "paint E/S doors & C/R coins; click a door to route it".to_string(),
     };
-    let x = EXIT_DEST_BTN.x + EXIT_DEST_BTN.w as i32 + 16;
+    let x = dest_btn.x + dest_btn.w as i32 + 16;
     let y = HUD_TOP + (HUD_HEIGHT - font::line_height(1)) / 2;
     font::draw_text(canvas, x, y, &msg, Color::RGB(205, 205, 222), 1);
 }
@@ -632,6 +622,7 @@ pub fn draw_level_overlay(
     docs: &[Document],
     current: usize,
     overlay: Overlay,
+    scroll: usize,
 ) {
     let count = docs.len();
     let r = overlay_rect(count);
@@ -643,15 +634,26 @@ pub fn draw_level_overlay(
     canvas.set_draw_color(Color::RGB(95, 95, 125));
     let _ = canvas.draw_rect(r);
 
-    let title = match overlay {
+    let base_title = match overlay {
         Overlay::Jump => "Go to level  (Esc to close)",
         Overlay::PickDest => "Pick destination  (Esc to cancel)",
+    };
+    let title = if count > MAX_OVERLAY_ROWS {
+        format!(
+            "{}  [{}-{} / {}]",
+            base_title,
+            scroll + 1,
+            (scroll + overlay_visible_rows(count)).min(count),
+            count
+        )
+    } else {
+        base_title.to_string()
     };
     font::draw_text(
         canvas,
         r.x() + OVERLAY_PAD,
         r.y() + 8,
-        title,
+        &title,
         Color::RGB(255, 235, 90),
         1,
     );
@@ -663,8 +665,9 @@ pub fn draw_level_overlay(
     );
 
     let first = r.y() + OVERLAY_TITLE_H + OVERLAY_PAD;
-    for (i, doc) in docs.iter().enumerate() {
-        let ry = first + i as i32 * OVERLAY_ROW_H;
+    let visible = overlay_visible_rows(count);
+    for (row, (i, doc)) in docs.iter().enumerate().skip(scroll).take(visible).enumerate() {
+        let ry = first + row as i32 * OVERLAY_ROW_H;
         if i == current {
             canvas.set_draw_color(Color::RGB(58, 58, 40));
             let _ = canvas.fill_rect(Rect::new(
@@ -687,6 +690,24 @@ pub fn draw_level_overlay(
         };
         font::draw_text(canvas, r.x() + OVERLAY_PAD + 4, ry + 4, &label, color, 1);
     }
+}
+
+/// Draw a warning banner at the top of the play area when the user tries to
+/// quit with unsaved edits.
+pub fn draw_quit_confirm_banner(canvas: &mut WindowCanvas) {
+    let h = 26;
+    let bar = Rect::new(0, TILE_AREA_TOP, VIEW_WIDTH, h);
+    canvas.set_draw_color(Color::RGBA(110, 35, 35, 235));
+    let _ = canvas.fill_rect(bar);
+    canvas.set_draw_color(Color::RGB(235, 110, 110));
+    let _ = canvas.draw_line(
+        (0, TILE_AREA_TOP + h as i32 - 1),
+        (VIEW_WIDTH as i32, TILE_AREA_TOP + h as i32 - 1),
+    );
+    let msg = "Unsaved changes! Press Esc/Q again to quit without saving, or Ctrl+S to save.";
+    let tx = (VIEW_WIDTH as i32 - font::text_width(msg, 1)) / 2;
+    let ty = TILE_AREA_TOP + (h as i32 - font::line_height(1)) / 2;
+    font::draw_text(canvas, tx, ty, msg, Color::RGB(255, 235, 170), 1);
 }
 
 pub fn draw_hud(
@@ -842,11 +863,12 @@ enum ArrowDir {
 
 /// Draw a resize button (grow on left-click, shrink on right-click).
 fn draw_resize_button(canvas: &mut WindowCanvas, b: ButtonRect, dir: ArrowDir) {
-    let r = b.rect();
-    canvas.set_draw_color(Color::RGB(45, 55, 65));
-    let _ = canvas.fill_rect(r);
-    canvas.set_draw_color(Color::RGB(80, 100, 110));
-    let _ = canvas.draw_rect(r);
+    draw_button_frame(
+        canvas,
+        b,
+        Color::RGB(45, 55, 65),
+        Color::RGB(80, 100, 110),
+    );
     draw_arrow_shape(canvas, b, dir, Color::RGB(120, 200, 160));
 }
 
@@ -878,11 +900,12 @@ fn draw_arrow_shape(canvas: &mut WindowCanvas, b: ButtonRect, dir: ArrowDir, col
 
 /// Draw a green play (triangle) button.
 fn draw_play_button(canvas: &mut WindowCanvas, b: ButtonRect) {
-    let r = b.rect();
-    canvas.set_draw_color(Color::RGB(40, 80, 50));
-    let _ = canvas.fill_rect(r);
-    canvas.set_draw_color(Color::RGB(80, 160, 100));
-    let _ = canvas.draw_rect(r);
+    draw_button_frame(
+        canvas,
+        b,
+        Color::RGB(40, 80, 50),
+        Color::RGB(80, 160, 100),
+    );
 
     // Filled triangle pointing right
     let (cx, cy) = b.center();
@@ -898,19 +921,20 @@ fn draw_play_button(canvas: &mut WindowCanvas, b: ButtonRect) {
 /// Draw the normal-mode button: a small brick/tile glyph, lit up yellow while
 /// normal (tile-painting) mode is active.
 fn draw_normal_button(canvas: &mut WindowCanvas, b: ButtonRect, active: bool) {
-    let r = b.rect();
-    if active {
-        canvas.set_draw_color(Color::RGB(80, 75, 40));
-    } else {
-        canvas.set_draw_color(Color::RGB(50, 50, 65));
-    }
-    let _ = canvas.fill_rect(r);
-    canvas.set_draw_color(if active {
-        Color::RGB(255, 235, 90)
-    } else {
-        Color::RGB(90, 90, 110)
-    });
-    let _ = canvas.draw_rect(r);
+    draw_button_frame(
+        canvas,
+        b,
+        if active {
+            Color::RGB(80, 75, 40)
+        } else {
+            Color::RGB(50, 50, 65)
+        },
+        if active {
+            Color::RGB(255, 235, 90)
+        } else {
+            Color::RGB(90, 90, 110)
+        },
+    );
 
     // A little brick wall: an outer block with a couple of mortar lines.
     let glyph = if active {
@@ -930,22 +954,23 @@ fn draw_normal_button(canvas: &mut WindowCanvas, b: ButtonRect, active: bool) {
     let _ = canvas.draw_line((cx + 6, cy), (cx + 6, cy + 7));
 }
 
-/// Draw the path-edit toggle button: a little zig-zag path with dotted nodes,
+/// Draw the path-edit mode button: a little zig-zag path with dotted nodes,
 /// lit up yellow while path mode is active.
 fn draw_block_button(canvas: &mut WindowCanvas, b: ButtonRect, active: bool) {
-    let r = b.rect();
-    if active {
-        canvas.set_draw_color(Color::RGB(80, 75, 40));
-    } else {
-        canvas.set_draw_color(Color::RGB(50, 50, 65));
-    }
-    let _ = canvas.fill_rect(r);
-    canvas.set_draw_color(if active {
-        Color::RGB(255, 235, 90)
-    } else {
-        Color::RGB(90, 90, 110)
-    });
-    let _ = canvas.draw_rect(r);
+    draw_button_frame(
+        canvas,
+        b,
+        if active {
+            Color::RGB(80, 75, 40)
+        } else {
+            Color::RGB(50, 50, 65)
+        },
+        if active {
+            Color::RGB(255, 235, 90)
+        } else {
+            Color::RGB(90, 90, 110)
+        },
+    );
 
     // A small zig-zag path with node dots, matching the overlay's look.
     let glyph = if active {
@@ -977,19 +1002,20 @@ fn draw_block_button(canvas: &mut WindowCanvas, b: ButtonRect, active: bool) {
 /// is clear which of the two deco modes is in effect.
 fn draw_deco_button(canvas: &mut WindowCanvas, b: ButtonRect, layer: Option<DecoLayer>) {
     let active = layer.is_some();
-    let r = b.rect();
-    if active {
-        canvas.set_draw_color(Color::RGB(40, 70, 55));
-    } else {
-        canvas.set_draw_color(Color::RGB(50, 50, 65));
-    }
-    let _ = canvas.fill_rect(r);
-    canvas.set_draw_color(if active {
-        Color::RGB(120, 220, 150)
-    } else {
-        Color::RGB(90, 90, 110)
-    });
-    let _ = canvas.draw_rect(r);
+    draw_button_frame(
+        canvas,
+        b,
+        if active {
+            Color::RGB(40, 70, 55)
+        } else {
+            Color::RGB(50, 50, 65)
+        },
+        if active {
+            Color::RGB(120, 220, 150)
+        } else {
+            Color::RGB(90, 90, 110)
+        },
+    );
 
     let (cx, cy) = b.center();
 

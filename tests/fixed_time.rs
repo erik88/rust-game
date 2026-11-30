@@ -1,9 +1,15 @@
-use rustgamex::time::TimeProvider;
+use rustgame::time::TimeProvider;
 
 /// Fixed-time provider for testing - always returns 1/60th of a second
 /// Does NOT sleep, allowing tests to run at full speed
 pub struct FixedTime {
     frame_time: f32,
+}
+
+impl Default for FixedTime {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl FixedTime {

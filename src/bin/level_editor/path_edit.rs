@@ -3,8 +3,8 @@
 //! operation keeps the path valid by construction (all segments strictly
 //! horizontal or vertical), matching the rule the level parser enforces.
 
-use rustgamex::level::{LevelData, PathBlock};
-use rustgamex::tiles::TilePos;
+use rustgame::level::{LevelData, PathBlock};
+use rustgame::tiles::TilePos;
 
 use crate::layout::cursor_tile;
 

@@ -16,7 +16,7 @@ png = "0.17"
 bundle-sdl2 = ["sdl2/bundled", "sdl2/static-link"]
 
 [lib]
-name = "rustgamex"
+name = "rustgame"
 path = "src/lib.rs"
 
 [[bin]]

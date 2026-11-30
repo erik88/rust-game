@@ -5,26 +5,29 @@
 use sdl2::keyboard::Keycode;
 use sdl2::mouse::MouseButton;
 use sdl2::render::WindowCanvas;
+use std::collections::HashSet;
 use std::path::PathBuf;
 
-use rustgamex::level::{DecoLayer, Edge, LevelData};
-use rustgamex::player::Player;
-use rustgamex::tilemap::TileMap;
-use rustgamex::tiles::{self, TILE_SIZE, TilePos};
+use rustgame::level::{DecoLayer, Edge, LevelData};
+use rustgame::player::Player;
+use rustgame::tilemap::TileMap;
+use rustgame::tiles::{self, TILE_SIZE, TilePos};
 
-use crate::layout::{
-    BLOCK_BTN, DECO_BTN, EXIT_BTN, HUD_TOP, LEVELS_BTN, NORMAL_BTN, PATH_LOOP_BTN, PATH_NEW_BTN,
-    PLAY_BTN, RESIZE_BOT_BTN, RESIZE_LEFT_BTN, RESIZE_RIGHT_BTN, RESIZE_TOP_BTN, SELECT_BTN,
-    TILE_AREA_TOP, VIEW_WIDTH, cursor_tile, cursor_tile_i, in_overlay, overlay_row_at,
-};
 use crate::layout::PAN_SPEED;
-use crate::path_edit::{Drag, toggle_loop};
+use crate::layout::{
+    BLOCK_BTN, DECO_BTN, EXIT_BTN, HUD_TOP, LEVELS_BTN, MAX_OVERLAY_ROWS, NORMAL_BTN,
+    PATH_LOOP_BTN, PATH_NEW_BTN, PLAY_BTN, RESIZE_BOT_BTN, RESIZE_LEFT_BTN, RESIZE_RIGHT_BTN,
+    RESIZE_TOP_BTN, SELECT_BTN, TILE_AREA_TOP, TOP_BAR_HEIGHT, VIEW_WIDTH, cursor_tile,
+    cursor_tile_i, exit_dest_btn, in_deco_picker, in_overlay, overlay_row_at, palette_slot_at,
+    picker_sprite_at,
+};
+use crate::path_edit::{self, Drag, toggle_loop};
 use crate::select::{SelectDrag, Selection, clamp_move_target, move_selection};
-use crate::tools::{Tool, layer_name, reconcile_exit};
+use crate::tools::{Tool, apply_tool, erase_deco, is_door, layer_name, place_deco, reconcile_exit};
 
-/// Which editing mode the editor is in. Exactly one is active at a time; the
-/// bottom tool palette is shown only in [`Mode::Normal`].
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// Which editing mode the editor is in. Exactly one is active at a time;
+/// [`Mode::Normal`] and [`Mode::Exit`] display tool palettes in the bottom bar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     /// Paint normal tiles from the bottom palette.
     Normal,
@@ -32,7 +35,7 @@ pub enum Mode {
     Path,
     /// Place render-only decorations.
     Deco,
-    /// Select exit doors and set where each one leads.
+    /// Paint doors/coins, select exit doors and set where each one leads.
     Exit,
     /// Select a rectangular block of tiles and drag it to move or copy it.
     Select,
@@ -67,20 +70,46 @@ pub struct Document {
     pub modified: bool,
 }
 
-/// Camera-panning keys currently held. Grouped so they can all be released in
-/// one place (e.g. after launching the game, which can swallow the key-up
-/// events that would otherwise clear them).
+/// Camera-panning and modifier keys currently held. Tracked by individual
+/// keycode so releasing one alias (e.g. `A` while `Left` is held, or `LCtrl`
+/// while `RCtrl` is held) never clears the action prematurely, and grouped so
+/// all held keys can be cleared after launching the game.
 #[derive(Default)]
 pub struct Pan {
-    pub left: bool,
-    pub right: bool,
-    pub up: bool,
-    pub down: bool,
+    keys: HashSet<Keycode>,
 }
 
 impl Pan {
+    pub fn press(&mut self, key: Keycode) {
+        self.keys.insert(key);
+    }
+
+    pub fn release(&mut self, key: Keycode) {
+        self.keys.remove(&key);
+    }
+
+    pub fn left(&self) -> bool {
+        self.keys.contains(&Keycode::Left) || self.keys.contains(&Keycode::A)
+    }
+
+    pub fn right(&self) -> bool {
+        self.keys.contains(&Keycode::Right) || self.keys.contains(&Keycode::D)
+    }
+
+    pub fn up(&self) -> bool {
+        self.keys.contains(&Keycode::Up) || self.keys.contains(&Keycode::W)
+    }
+
+    pub fn down(&self) -> bool {
+        self.keys.contains(&Keycode::Down) || self.keys.contains(&Keycode::S)
+    }
+
+    pub fn ctrl(&self) -> bool {
+        self.keys.contains(&Keycode::LCtrl) || self.keys.contains(&Keycode::RCtrl)
+    }
+
     pub fn clear(&mut self) {
-        *self = Pan::default();
+        self.keys.clear();
     }
 }
 
@@ -89,19 +118,15 @@ impl Pan {
 /// their event to a `UICommand` and run it through [`Editor::execute`], so each
 /// action's behaviour lives in exactly one place instead of being duplicated
 /// between the key and mouse handlers.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UICommand {
     /// Move to the previous / next level (wrapping).
     PrevLevel,
     NextLevel,
-    /// Switch to a specific mode (the F1/F2 keys and the Normal button).
+    /// Switch to a specific mode (F1/F2/F4/F5 and their toolbar buttons).
     SetMode(Mode),
-    /// Path button: toggle between Path mode and Normal.
-    ToggleBlockMode,
-    /// Deco button: enter deco mode on background, then toggle background <-> foreground.
+    /// Deco button / F3: enter deco mode on background, then toggle background <-> foreground.
     CycleDecoMode,
-    /// F3: enter deco mode, flipping the active layer on each press.
-    FlipDecoLayer,
     /// Grow (or, when `shrink`, shrink) the canvas at one edge.
     Resize { edge: Edge, shrink: bool },
     /// Arm a fresh path block (the next level click places its first point).
@@ -126,7 +151,7 @@ pub enum UICommand {
     Save,
     /// Launch the game on the current level.
     Play,
-    /// Quit the editor.
+    /// Quit the editor (requires confirmation when unsaved edits exist).
     Quit,
 }
 
@@ -148,7 +173,7 @@ pub struct Editor {
     pub show_grid: bool,
     pub pan: Pan,
     pub mouse: (i32, i32),
-    /// The active editing mode (normal tiles / path blocks / decorations).
+    /// The active editing mode (normal / path / decorations / exit / select).
     pub mode: Mode,
     /// Path-block editing state (used while in `Mode::Path`).
     pub active_block: Option<usize>,
@@ -166,11 +191,10 @@ pub struct Editor {
     pub selection: Option<Selection>,
     /// The in-progress selection drag (rubber-band or move/copy), in `Mode::Select`.
     pub select_drag: Option<SelectDrag>,
-    /// Whether a Ctrl key is currently held, so a Select-mode drag copies instead
-    /// of moves. Tracked from key events since mouse events carry no modifiers.
-    pub copy_mod: bool,
     /// The open full-list level overlay, if any (level browser / destination picker).
     pub overlay: Option<Overlay>,
+    /// Top visible row index when the level overlay scrolls.
+    pub overlay_scroll: usize,
     /// Rendered view of the current level, rebuilt from it whenever `dirty`.
     pub tilemap: TileMap,
     pub player: Player,
@@ -178,9 +202,12 @@ pub struct Editor {
     /// A pending level switch, applied once per frame after event handling so
     /// the index never changes mid-iteration.
     pub switch_to: Option<usize>,
-    /// Set by [`UICommand::Quit`]; breaks the main loop after the frame.
+    /// Set after a first Esc/Q press when unsaved edits exist; a second press
+    /// confirms quitting without saving.
+    pub quit_confirm: bool,
+    /// Set by [`UICommand::Quit`] (or window close); breaks the main loop.
     pub quit: bool,
-    /// Set whenever the window title needs refreshing (level/tool/modified
+    /// Set whenever the window title needs refreshing (level/mode/tool/modified
     /// state changed); `main` re-applies it once per frame.
     pub retitle: bool,
 }
@@ -211,39 +238,66 @@ impl Editor {
             selected_door: None,
             selection: None,
             select_drag: None,
-            copy_mod: false,
             overlay: None,
+            overlay_scroll: 0,
             tilemap,
             player,
             dirty: false,
             switch_to: None,
+            quit_confirm: false,
             quit: false,
             retitle: false,
         }
+    }
+
+    /// True if any open document has unsaved edits.
+    pub fn has_unsaved(&self) -> bool {
+        self.docs.iter().any(|d| d.modified)
+    }
+
+    /// Dismiss any pending unsaved-quit confirmation prompt.
+    pub fn clear_quit_confirm(&mut self) {
+        if self.quit_confirm {
+            self.quit_confirm = false;
+            self.retitle = true;
+        }
+    }
+
+    /// Open the level list overlay, scrolling it so the current level is visible.
+    pub fn open_overlay(&mut self, overlay: Overlay) {
+        self.overlay = Some(overlay);
+        let max_scroll = self.docs.len().saturating_sub(MAX_OVERLAY_ROWS);
+        if self.current < self.overlay_scroll {
+            self.overlay_scroll = self.current;
+        } else if self.current >= self.overlay_scroll + MAX_OVERLAY_ROWS {
+            self.overlay_scroll = (self.current + 1 - MAX_OVERLAY_ROWS).min(max_scroll);
+        } else {
+            self.overlay_scroll = self.overlay_scroll.min(max_scroll);
+        }
+    }
+
+    /// Scroll the level-browser overlay by `delta` rows (positive scrolls down).
+    pub fn scroll_overlay(&mut self, delta: i32) {
+        let max_scroll = self.docs.len().saturating_sub(MAX_OVERLAY_ROWS);
+        let next = (self.overlay_scroll as isize + delta as isize).clamp(0, max_scroll as isize);
+        self.overlay_scroll = next as usize;
     }
 
     /// Run a single [`UICommand`]. This is the one place each action's effect
     /// is defined; the keyboard and mouse handlers only translate input into a
     /// command and call here.
     pub fn execute(&mut self, cmd: UICommand) {
+        if cmd != UICommand::Quit {
+            self.clear_quit_confirm();
+        }
         match cmd {
             UICommand::PrevLevel => self.switch_level(-1),
             UICommand::NextLevel => self.switch_level(1),
             UICommand::SetMode(mode) => self.set_mode(mode),
-            UICommand::ToggleBlockMode => {
-                // A second click on the path button returns to Normal.
-                let next = if self.mode == Mode::Path {
-                    Mode::Normal
-                } else {
-                    Mode::Path
-                };
-                self.set_mode(next);
-            }
             UICommand::CycleDecoMode => {
                 // Background and foreground are two separate deco modes on one
-                // button: the first click enters background; further clicks just
-                // toggle between background and foreground (never back to Normal,
-                // use another mode button for that).
+                // button / F3 shortcut: entering deco mode always starts on
+                // background, and further presses toggle background <-> foreground.
                 if self.mode != Mode::Deco {
                     self.deco_layer = DecoLayer::Background;
                 } else if self.deco_layer == DecoLayer::Background {
@@ -254,14 +308,6 @@ impl Editor {
                 self.set_mode(Mode::Deco);
                 println!("Deco layer: {}", layer_name(self.deco_layer));
             }
-            UICommand::FlipDecoLayer => {
-                self.deco_layer = if self.deco_layer == DecoLayer::Foreground {
-                    DecoLayer::Background
-                } else {
-                    DecoLayer::Foreground
-                };
-                self.set_mode(Mode::Deco);
-            }
             UICommand::Resize { edge, shrink } => {
                 let changed = if shrink {
                     self.docs[self.current].level.shrink(edge)
@@ -270,6 +316,16 @@ impl Editor {
                     true
                 };
                 if changed {
+                    // Resizing shifts/drops grid coordinates, so drop transient
+                    // coordinate-based selections and re-check active_block.
+                    self.selection = None;
+                    self.select_drag = None;
+                    self.selected_door = None;
+                    self.dragging = None;
+                    let block_count = self.docs[self.current].level.path_blocks.len();
+                    if self.active_block.is_some_and(|b| b >= block_count) {
+                        self.active_block = None;
+                    }
                     self.mark_changed();
                 }
             }
@@ -312,7 +368,7 @@ impl Editor {
             }
             UICommand::ToggleGrid => self.show_grid = !self.show_grid,
             UICommand::OpenLevels => {
-                self.overlay = Some(Overlay::Jump);
+                self.open_overlay(Overlay::Jump);
             }
             UICommand::CloseOverlay => self.overlay = None,
             UICommand::Home => {
@@ -325,10 +381,20 @@ impl Editor {
             }
             UICommand::Play => {
                 launch_game(&self.docs[self.current]);
-                // Reset pan keys so any held during the game don't carry over.
+                // Reset held keys so any held during the game don't carry over.
                 self.pan.clear();
             }
-            UICommand::Quit => self.quit = true,
+            UICommand::Quit => {
+                if self.has_unsaved() && !self.quit_confirm {
+                    self.quit_confirm = true;
+                    self.retitle = true;
+                    println!(
+                        "Unsaved changes! Press Esc/Q again to quit without saving, or Ctrl+S to save."
+                    );
+                } else {
+                    self.quit = true;
+                }
+            }
         }
     }
 
@@ -347,6 +413,7 @@ impl Editor {
             self.selection = None;
         }
         self.select_drag = None;
+        self.retitle = true;
         println!("Mode: {}", mode.name());
     }
 
@@ -357,6 +424,329 @@ impl Editor {
         let n = self.docs.len();
         let next = (self.current + 1) % n;
         self.docs[next].level.id.clone()
+    }
+
+    /// Handle a mouse-button press anywhere in the editor window.
+    pub fn pointer_down(&mut self, mouse_btn: MouseButton, x: i32, y: i32) {
+        self.clear_quit_confirm();
+        if self.overlay.is_some() {
+            // While the level overlay is up it captures every click.
+            self.overlay_click(mouse_btn, x, y);
+        } else if y < TOP_BAR_HEIGHT {
+            if let Some(cmd) = topbar_command(mouse_btn, x, y) {
+                self.execute(cmd);
+            }
+        } else if y >= HUD_TOP {
+            self.hud_click(mouse_btn, x, y);
+        } else {
+            self.play_area_click(mouse_btn, x, y);
+        }
+    }
+
+    /// Handle pointer motion while a mouse button may be held.
+    pub fn pointer_drag(&mut self, x: i32, y: i32, left: bool, right: bool) {
+        self.mouse = (x, y);
+        if self.overlay.is_some() {
+            return;
+        }
+        match self.mode {
+            Mode::Path => {
+                if left
+                    && path_edit::drag_path(
+                        &mut self.docs[self.current].level,
+                        self.active_block,
+                        self.dragging,
+                        x,
+                        y,
+                        self.camera_x,
+                        self.camera_y,
+                    )
+                {
+                    self.mark_changed();
+                }
+            }
+            Mode::Deco => {
+                if in_deco_picker(x, y) {
+                    return;
+                }
+                let changed = if left {
+                    place_deco(
+                        &mut self.docs[self.current].level,
+                        self.deco_sprite,
+                        self.deco_layer,
+                        x,
+                        y,
+                        self.camera_x,
+                        self.camera_y,
+                    )
+                } else if right {
+                    erase_deco(
+                        &mut self.docs[self.current].level,
+                        self.deco_layer,
+                        x,
+                        y,
+                        self.camera_x,
+                        self.camera_y,
+                    )
+                } else {
+                    false
+                };
+                if changed {
+                    self.mark_changed();
+                }
+            }
+            Mode::Normal if (TILE_AREA_TOP..HUD_TOP).contains(&y) => {
+                let tool = if left {
+                    Some(self.palette[self.selected])
+                } else if right {
+                    Some(Tool::Erase)
+                } else {
+                    None
+                };
+                if let Some(tool) = tool {
+                    let dest = self.default_exit_dest();
+                    if apply_tool(
+                        &mut self.docs[self.current].level,
+                        tool,
+                        &dest,
+                        x,
+                        y,
+                        self.camera_x,
+                        self.camera_y,
+                    ) {
+                        self.mark_changed();
+                    }
+                }
+            }
+            Mode::Exit if (TILE_AREA_TOP..HUD_TOP).contains(&y) => {
+                // Drag to paint coins/doors or erase with right button, without
+                // accidentally overwriting an existing door when left-dragging
+                // a non-door tool.
+                if left {
+                    let tool = self.exit_palette[self.exit_tool];
+                    self.apply_exit_left(tool, x, y, false);
+                } else if right {
+                    let dest = self.default_exit_dest();
+                    if apply_tool(
+                        &mut self.docs[self.current].level,
+                        Tool::Erase,
+                        &dest,
+                        x,
+                        y,
+                        self.camera_x,
+                        self.camera_y,
+                    ) {
+                        self.mark_changed();
+                    }
+                }
+            }
+            Mode::Select => {
+                // Rubber-band: grow the selection to the cursor. A move drag
+                // needs no state here — its preview follows the mouse.
+                if let Some(SelectDrag::Marquee { anchor }) = self.select_drag
+                    && let Some(tile) = cursor_tile(
+                        &self.docs[self.current].level,
+                        x,
+                        y,
+                        self.camera_x,
+                        self.camera_y,
+                    )
+                {
+                    self.selection = Some(Selection::from_corners(anchor, tile));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Handle a click in the bottom HUD bar.
+    fn hud_click(&mut self, mouse_btn: MouseButton, x: i32, y: i32) {
+        match self.mode {
+            Mode::Normal => {
+                if mouse_btn == MouseButton::Left
+                    && let Some(slot) = palette_slot_at(x, self.palette.len())
+                {
+                    self.selected = slot;
+                    self.retitle = true;
+                }
+            }
+            Mode::Path => {
+                if let Some(cmd) = path_menu_command(mouse_btn, x, y) {
+                    self.execute(cmd);
+                }
+            }
+            Mode::Exit => {
+                if mouse_btn == MouseButton::Left {
+                    if let Some(slot) = palette_slot_at(x, self.exit_palette.len()) {
+                        self.exit_tool = slot;
+                        self.retitle = true;
+                    } else if self.selected_door.is_some()
+                        && exit_dest_btn(self.exit_palette.len()).contains(x, y)
+                    {
+                        self.open_overlay(Overlay::PickDest);
+                    }
+                }
+            }
+            Mode::Deco | Mode::Select => {}
+        }
+    }
+
+    /// Handle a mouse click inside the play area (between top bar and HUD).
+    fn play_area_click(&mut self, mouse_btn: MouseButton, x: i32, y: i32) {
+        match self.mode {
+            Mode::Exit => match mouse_btn {
+                MouseButton::Left => {
+                    let tool = self.exit_palette[self.exit_tool];
+                    self.apply_exit_left(tool, x, y, true);
+                }
+                MouseButton::Right => {
+                    let dest = self.default_exit_dest();
+                    if apply_tool(
+                        &mut self.docs[self.current].level,
+                        Tool::Erase,
+                        &dest,
+                        x,
+                        y,
+                        self.camera_x,
+                        self.camera_y,
+                    ) {
+                        self.mark_changed();
+                    }
+                    let tile = cursor_tile(
+                        &self.docs[self.current].level,
+                        x,
+                        y,
+                        self.camera_x,
+                        self.camera_y,
+                    );
+                    if self.selected_door == tile {
+                        self.selected_door = None;
+                    }
+                }
+                _ => {}
+            },
+            Mode::Deco => {
+                if in_deco_picker(x, y) {
+                    if mouse_btn == MouseButton::Left
+                        && let Some(s) = picker_sprite_at(x, y)
+                    {
+                        self.deco_sprite = s;
+                        self.retitle = true;
+                    }
+                } else {
+                    let changed = match mouse_btn {
+                        MouseButton::Left => place_deco(
+                            &mut self.docs[self.current].level,
+                            self.deco_sprite,
+                            self.deco_layer,
+                            x,
+                            y,
+                            self.camera_x,
+                            self.camera_y,
+                        ),
+                        MouseButton::Right => erase_deco(
+                            &mut self.docs[self.current].level,
+                            self.deco_layer,
+                            x,
+                            y,
+                            self.camera_x,
+                            self.camera_y,
+                        ),
+                        _ => false,
+                    };
+                    if changed {
+                        self.mark_changed();
+                    }
+                }
+            }
+            Mode::Path => {
+                let changed = match mouse_btn {
+                    MouseButton::Left => path_edit::path_left_click(
+                        &mut self.docs[self.current].level,
+                        &mut self.active_block,
+                        &mut self.dragging,
+                        &mut self.start_new,
+                        x,
+                        y,
+                        self.camera_x,
+                        self.camera_y,
+                    ),
+                    MouseButton::Right => path_edit::path_right_click(
+                        &mut self.docs[self.current].level,
+                        &mut self.active_block,
+                        x,
+                        y,
+                        self.camera_x,
+                        self.camera_y,
+                    ),
+                    _ => false,
+                };
+                if changed {
+                    self.mark_changed();
+                }
+            }
+            Mode::Select => self.select_press(mouse_btn, x, y),
+            Mode::Normal => {
+                let tool = match mouse_btn {
+                    MouseButton::Left => self.palette[self.selected],
+                    MouseButton::Right => Tool::Erase,
+                    _ => return,
+                };
+                let dest = self.default_exit_dest();
+                if apply_tool(
+                    &mut self.docs[self.current].level,
+                    tool,
+                    &dest,
+                    x,
+                    y,
+                    self.camera_x,
+                    self.camera_y,
+                ) {
+                    self.mark_changed();
+                }
+            }
+        }
+    }
+
+    /// Apply a left-click (or left-drag) in Exit mode. Clicking an existing
+    /// door selects it instead of overwriting it with coins/erase; only the
+    /// opposite door tool converts it (normal <-> secret). Right-click still
+    /// erases doors.
+    fn apply_exit_left(&mut self, tool: Tool, x: i32, y: i32, update_selection: bool) {
+        let Some(tile) = cursor_tile(
+            &self.docs[self.current].level,
+            x,
+            y,
+            self.camera_x,
+            self.camera_y,
+        ) else {
+            return;
+        };
+
+        let existing_is_door = is_door(&self.docs[self.current].level, tile);
+        let tool_is_door = matches!(tool, Tool::Tile(tiles::EXIT | tiles::SECRET_EXIT));
+
+        // On an existing door, only allow converting between normal and secret
+        // doors; otherwise leave the door intact so clicking it just selects it.
+        if !existing_is_door || tool_is_door {
+            let dest = self.default_exit_dest();
+            if apply_tool(
+                &mut self.docs[self.current].level,
+                tool,
+                &dest,
+                x,
+                y,
+                self.camera_x,
+                self.camera_y,
+            ) {
+                self.mark_changed();
+            }
+        }
+
+        if update_selection {
+            self.selected_door =
+                is_door(&self.docs[self.current].level, tile).then_some(tile);
+        }
     }
 
     /// Handle a click while the level overlay is open: a row either jumps to that
@@ -370,7 +760,7 @@ impl Editor {
             return;
         };
         let count = self.docs.len();
-        match overlay_row_at(count, x, y) {
+        match overlay_row_at(count, self.overlay_scroll, x, y) {
             Some(i) => {
                 match overlay {
                     Overlay::Jump => self.switch_to = Some(i),
@@ -416,7 +806,7 @@ impl Editor {
                     let grab = (tile.0 - sel.min.0, tile.1 - sel.min.1);
                     self.select_drag = Some(SelectDrag::Move {
                         grab,
-                        copy: self.copy_mod,
+                        copy: self.pan.ctrl(),
                     });
                 } else {
                     self.selection = Some(Selection::from_corners(tile, tile));
@@ -504,16 +894,16 @@ impl Editor {
     /// Advance the camera by the held pan keys and clamp it to the level.
     pub fn update_camera(&mut self, delta_time: f32) {
         let pan = PAN_SPEED * delta_time;
-        if self.pan.left {
+        if self.pan.left() {
             self.camera_x -= pan;
         }
-        if self.pan.right {
+        if self.pan.right() {
             self.camera_x += pan;
         }
-        if self.pan.up {
+        if self.pan.up() {
             self.camera_y -= pan;
         }
-        if self.pan.down {
+        if self.pan.down() {
             self.camera_y += pan;
         }
 
@@ -524,6 +914,46 @@ impl Editor {
         let max_camera_y = (level_height - tile_area_h).max(0.0);
         self.camera_x = self.camera_x.clamp(0.0, max_camera_x);
         self.camera_y = self.camera_y.clamp(0.0, max_camera_y);
+    }
+
+    /// Refresh the SDL window title with the current level, dimensions, and
+    /// active mode/tool (plus any unsaved-quit prompt).
+    pub fn update_title(&self, canvas: &mut WindowCanvas) {
+        let doc = &self.docs[self.current];
+        let name = if doc.level.name.is_empty() {
+            "(unnamed)"
+        } else {
+            doc.level.name.as_str()
+        };
+        let modified = if doc.modified { "*" } else { "" };
+        let context = match self.mode {
+            Mode::Normal => format!("Tool: {}", self.palette[self.selected].name()),
+            Mode::Exit => format!("Exit: {}", self.exit_palette[self.exit_tool].name()),
+            Mode::Deco => format!(
+                "Deco: {} #{}",
+                layer_name(self.deco_layer),
+                self.deco_sprite
+            ),
+            Mode::Path => "Mode: Path".to_string(),
+            Mode::Select => "Mode: Select".to_string(),
+        };
+        let prompt = if self.quit_confirm {
+            "   |   Unsaved changes! Press Esc/Q again to quit"
+        } else {
+            ""
+        };
+        let title = format!(
+            "Level Editor  [{}/{}]  {}{}   |   {}x{}   |   {}{}",
+            self.current + 1,
+            self.docs.len(),
+            name,
+            modified,
+            doc.level.width(),
+            doc.level.height(),
+            context,
+            prompt,
+        );
+        let _ = canvas.window_mut().set_title(&title);
     }
 }
 
@@ -555,7 +985,7 @@ pub fn key_command(key: Keycode, ctrl: bool, shift: bool, mode: Mode) -> Option<
         Keycode::G => UICommand::ToggleGrid,
         Keycode::F1 => UICommand::SetMode(Mode::Normal),
         Keycode::F2 => UICommand::SetMode(Mode::Path),
-        Keycode::F3 => UICommand::FlipDecoLayer,
+        Keycode::F3 => UICommand::CycleDecoMode,
         Keycode::F4 => UICommand::SetMode(Mode::Exit),
         Keycode::F5 => UICommand::SetMode(Mode::Select),
         Keycode::N if mode == Mode::Path => UICommand::NewBlock,
@@ -580,7 +1010,7 @@ pub fn topbar_command(btn: MouseButton, x: i32, y: i32) -> Option<UICommand> {
         } else if NORMAL_BTN.contains(x, y) {
             return Some(UICommand::SetMode(Mode::Normal));
         } else if BLOCK_BTN.contains(x, y) {
-            return Some(UICommand::ToggleBlockMode);
+            return Some(UICommand::SetMode(Mode::Path));
         } else if DECO_BTN.contains(x, y) {
             return Some(UICommand::CycleDecoMode);
         } else if EXIT_BTN.contains(x, y) {
@@ -591,7 +1021,10 @@ pub fn topbar_command(btn: MouseButton, x: i32, y: i32) -> Option<UICommand> {
             return Some(UICommand::Play);
         }
     }
-    // Resize buttons respond to either button: left grows, right shrinks.
+    if btn != MouseButton::Left && btn != MouseButton::Right {
+        return None;
+    }
+    // Resize buttons respond only to left (grow) or right (shrink).
     let edge = if RESIZE_TOP_BTN.contains(x, y) {
         Some(Edge::Top)
     } else if RESIZE_BOT_BTN.contains(x, y) {
@@ -627,13 +1060,14 @@ pub fn spawn_player(level: &LevelData) -> Player {
     Player::new(level.spawn.0, level.spawn.1)
 }
 
-/// Test-play the level currently being edited: write it to a temp directory on
-/// its own and launch the game there. The temp dir contains only one level, and
-/// its exit doors may point at levels that aren't in it; the game tolerates an
-/// unresolvable door target by simply restarting the level. Blocks until the
-/// game window closes.
+/// Test-play the level currently being edited: write it to a clean per-process
+/// temp directory on its own and launch the game there. The temp dir contains
+/// only one level, and its exit doors may point at levels that aren't in it;
+/// the game tolerates an unresolvable door target by simply restarting the
+/// level. Blocks until the game window closes.
 fn launch_game(doc: &Document) {
-    let tmp = std::env::temp_dir().join("rustgame_preview");
+    let tmp = std::env::temp_dir().join(format!("rustgame_preview_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
     if let Err(e) = std::fs::create_dir_all(&tmp) {
         eprintln!("Failed to create temp dir: {e}");
         return;
@@ -643,9 +1077,10 @@ fn launch_game(doc: &Document) {
         return;
     }
 
+    let bin_name = format!("rustgame{}", std::env::consts::EXE_SUFFIX);
     let exe = std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join("rustgame")));
+        .and_then(|p| p.parent().map(|d| d.join(&bin_name)));
 
     let status = exe
         .filter(|p| p.exists())
@@ -677,23 +1112,125 @@ fn save(doc: &mut Document) {
     }
 }
 
-pub fn set_title(canvas: &mut WindowCanvas, docs: &[Document], current: usize, tool: Tool) {
-    let doc = &docs[current];
-    let name = if doc.level.name.is_empty() {
-        "(unnamed)"
-    } else {
-        doc.level.name.as_str()
-    };
-    let modified = if doc.modified { "*" } else { "" };
-    let title = format!(
-        "Level Editor  [{}/{}]  {}{}   |   {}x{}   |   Tool: {}",
-        current + 1,
-        docs.len(),
-        name,
-        modified,
-        doc.level.width(),
-        doc.level.height(),
-        tool.name(),
-    );
-    let _ = canvas.window_mut().set_title(&title);
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{click_at, empty_level};
+
+    fn test_editor() -> Editor {
+        let mut level = empty_level();
+        level.id = "level01".to_string();
+        let docs = vec![Document {
+            path: PathBuf::from("level01.txt"),
+            level,
+            modified: false,
+        }];
+        let palette = vec![Tool::Erase, Tool::Spawn, Tool::Tile(tiles::SOLID)];
+        let exit_palette = vec![
+            Tool::Erase,
+            Tool::Tile(tiles::EXIT),
+            Tool::Tile(tiles::SECRET_EXIT),
+            Tool::Tile(tiles::COIN),
+            Tool::Tile(tiles::RED_COIN),
+        ];
+        Editor::new(docs, palette, exit_palette)
+    }
+
+    #[test]
+    fn quit_requires_confirmation_when_unsaved() {
+        let mut ed = test_editor();
+        ed.mark_changed();
+
+        ed.execute(UICommand::Quit);
+        assert!(!ed.quit, "first quit should prompt instead of exiting");
+        assert!(ed.quit_confirm);
+
+        // Any other command dismisses the prompt.
+        ed.execute(UICommand::ToggleGrid);
+        assert!(!ed.quit_confirm);
+
+        // Two consecutive quits confirm and exit.
+        ed.execute(UICommand::Quit);
+        assert!(ed.quit_confirm && !ed.quit);
+        ed.execute(UICommand::Quit);
+        assert!(ed.quit);
+    }
+
+    #[test]
+    fn f3_and_deco_button_share_cycle_deco_behavior() {
+        let mut ed = test_editor();
+        // Start from Foreground so we verify entering Deco mode resets to Background.
+        ed.deco_layer = DecoLayer::Foreground;
+        assert_eq!(
+            key_command(Keycode::F3, false, false, Mode::Normal),
+            Some(UICommand::CycleDecoMode)
+        );
+
+        ed.execute(UICommand::CycleDecoMode);
+        assert!(ed.mode == Mode::Deco && ed.deco_layer == DecoLayer::Background);
+
+        ed.execute(UICommand::CycleDecoMode);
+        assert!(ed.mode == Mode::Deco && ed.deco_layer == DecoLayer::Foreground);
+    }
+
+    #[test]
+    fn exit_mode_click_selects_existing_door_without_overwriting() {
+        let mut ed = test_editor();
+        ed.execute(UICommand::SetMode(Mode::Exit));
+
+        // Paint a normal exit door at (3, 3) with exit_tool = 1 (Tool::Tile(EXIT)).
+        let (x, y) = click_at(3, 3);
+        ed.pointer_down(MouseButton::Left, x, y);
+        assert_eq!(ed.docs[0].level.tiles[3][3], tiles::EXIT);
+        assert_eq!(ed.selected_door, Some((3, 3)));
+
+        // Switch to Coin tool and click the door: should select, not overwrite.
+        ed.selected_door = None;
+        ed.exit_tool = 3; // Tool::Tile(COIN)
+        ed.pointer_down(MouseButton::Left, x, y);
+        assert_eq!(ed.docs[0].level.tiles[3][3], tiles::EXIT);
+        assert_eq!(ed.selected_door, Some((3, 3)));
+
+        // Right-click still erases the door.
+        ed.pointer_down(MouseButton::Right, x, y);
+        assert_eq!(ed.docs[0].level.tiles[3][3], tiles::EMPTY);
+        assert_eq!(ed.selected_door, None);
+    }
+
+    #[test]
+    fn topbar_resize_ignores_middle_click() {
+        let (cx, cy) = RESIZE_TOP_BTN.center();
+        assert_eq!(
+            topbar_command(MouseButton::Middle, cx, cy),
+            None,
+            "middle click must not trigger resize"
+        );
+        assert_eq!(
+            topbar_command(MouseButton::Left, cx, cy),
+            Some(UICommand::Resize {
+                edge: Edge::Top,
+                shrink: false
+            })
+        );
+        assert_eq!(
+            topbar_command(MouseButton::Right, cx, cy),
+            Some(UICommand::Resize {
+                edge: Edge::Top,
+                shrink: true
+            })
+        );
+    }
+
+    #[test]
+    fn resize_clears_stale_selection_and_selected_door() {
+        let mut ed = test_editor();
+        ed.selection = Some(Selection::from_corners((8, 8), (9, 9)));
+        ed.selected_door = Some((9, 9));
+        ed.execute(UICommand::Resize {
+            edge: Edge::Right,
+            shrink: true,
+        });
+        assert_eq!(ed.selection, None);
+        assert_eq!(ed.selected_door, None);
+    }
 }

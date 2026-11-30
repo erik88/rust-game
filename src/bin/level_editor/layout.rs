@@ -2,9 +2,9 @@
 //! every toolbar/menu button, and the helpers that map screen positions to
 //! UI elements or tile cells.
 
-use rustgamex::level::LevelData;
-use rustgamex::tiles::{self, TILE_SIZE};
-use rustgamex::{SCREEN_HEIGHT, SCREEN_WIDTH};
+use rustgame::level::LevelData;
+use rustgame::tiles::{self, TILE_SIZE, TilePos};
+use rustgame::{SCREEN_HEIGHT, SCREEN_WIDTH};
 use sdl2::rect::Rect;
 
 /// A rectangular UI button on the screen, with hit-testing. Kept as a distinct
@@ -77,10 +77,10 @@ pub const PATH_LOOP_BTN: ButtonRect = ButtonRect::new(
 // Tile area is between top bar and palette HUD
 pub const TILE_AREA_TOP: i32 = TOP_BAR_HEIGHT;
 
-// Decoration sprite picker: the whole 240x240 tilemap sheet (6x6 sprites at full
-// scale) drawn as an overlay in the top-right of the tile area while in
-// decoration mode. Clicking a cell selects that sprite.
-pub const PICKER_ROWS: i32 = 6;
+// Decoration sprite picker: the whole tilemap sheet (6x7 sprites at full scale)
+// drawn as an overlay in the top-right of the tile area while in decoration
+// mode. Clicking a cell selects that sprite.
+pub const PICKER_ROWS: i32 = tiles::SHEET_ROWS as i32;
 pub const PICKER_CELL: i32 = TILE_SIZE as i32;
 pub const PICKER_W: i32 = tiles::SHEET_COLUMNS as i32 * PICKER_CELL;
 pub const PICKER_H: i32 = PICKER_ROWS * PICKER_CELL;
@@ -114,44 +114,59 @@ pub const RESIZE_RIGHT_BTN: ButtonRect = ButtonRect::new(700, BTN_Y, 36, BTN_H);
 pub const PLAY_BTN: ButtonRect = ButtonRect::new(748, BTN_Y, 44, BTN_H);
 
 // Exit-mode HUD: a small tool palette (exit doors + coins) on the left, then a
-// button that routes the selected door's destination. The palette occupies the
-// first `EXIT_PALETTE_SLOTS` slots from the left margin, so the Set-dest button
-// clears them.
+// button that routes the selected door's destination. Computed from the actual
+// palette length so adding an exit tool can never silently overlap the button.
 pub const EXIT_MENU_BTN_H: i32 = 36;
-pub const EXIT_PALETTE_SLOTS: i32 = 5;
-pub const EXIT_DEST_BTN: ButtonRect = ButtonRect::new(
-    HUD_MARGIN_X + EXIT_PALETTE_SLOTS * (SLOT + SLOT_PAD) + 12,
-    HUD_TOP + (HUD_HEIGHT - EXIT_MENU_BTN_H) / 2,
-    130,
-    EXIT_MENU_BTN_H as u32,
-);
 
-// Level-browser overlay layout (a centred panel listing every level).
+pub fn exit_dest_btn(palette_slots: usize) -> ButtonRect {
+    ButtonRect::new(
+        HUD_MARGIN_X + palette_slots as i32 * (SLOT + SLOT_PAD) + 12,
+        HUD_TOP + (HUD_HEIGHT - EXIT_MENU_BTN_H) / 2,
+        130,
+        EXIT_MENU_BTN_H as u32,
+    )
+}
+
+// Level-browser overlay layout (a centred panel listing every level, scrolling
+// once there are more levels than fit in the play area).
 pub const OVERLAY_W: i32 = 440;
 pub const OVERLAY_ROW_H: i32 = 24;
 pub const OVERLAY_PAD: i32 = 10;
 pub const OVERLAY_TITLE_H: i32 = 26;
+pub const MAX_OVERLAY_ROWS: usize = 20;
+
+/// Number of visible rows in the level-browser overlay for `count` levels.
+pub fn overlay_visible_rows(count: usize) -> usize {
+    count.min(MAX_OVERLAY_ROWS)
+}
 
 /// Bounding rect of the level-browser overlay panel for `count` levels.
 pub fn overlay_rect(count: usize) -> Rect {
-    let h = OVERLAY_TITLE_H + count as i32 * OVERLAY_ROW_H + OVERLAY_PAD * 2;
+    let rows = overlay_visible_rows(count) as i32;
+    let h = OVERLAY_TITLE_H + rows * OVERLAY_ROW_H + OVERLAY_PAD * 2;
     let x = (VIEW_WIDTH as i32 - OVERLAY_W) / 2;
     let avail = HUD_TOP - TILE_AREA_TOP;
     let y = (TILE_AREA_TOP + (avail - h) / 2).max(TILE_AREA_TOP + 8);
     Rect::new(x, y, OVERLAY_W as u32, h as u32)
 }
 
-/// Index of the overlay list row under a screen position, if any.
-pub fn overlay_row_at(count: usize, x: i32, y: i32) -> Option<usize> {
+/// Index of the overlay list row under a screen position, if any, accounting for
+/// the current vertical scroll offset.
+pub fn overlay_row_at(count: usize, scroll: usize, x: i32, y: i32) -> Option<usize> {
     let r = overlay_rect(count);
     if x < r.x() + OVERLAY_PAD || x >= r.x() + r.width() as i32 - OVERLAY_PAD {
         return None;
     }
     let first = r.y() + OVERLAY_TITLE_H + OVERLAY_PAD;
-    for i in 0..count {
-        let ry = first + i as i32 * OVERLAY_ROW_H;
+    let visible = overlay_visible_rows(count);
+    for row in 0..visible {
+        let idx = scroll + row;
+        if idx >= count {
+            break;
+        }
+        let ry = first + row as i32 * OVERLAY_ROW_H;
         if y >= ry && y < ry + OVERLAY_ROW_H {
-            return Some(i);
+            return Some(idx);
         }
     }
     None
@@ -218,7 +233,7 @@ pub fn cursor_tile(
     screen_y: i32,
     camera_x: f32,
     camera_y: f32,
-) -> Option<(usize, usize)> {
+) -> Option<TilePos> {
     let (tx, ty) = screen_to_tile(screen_x, screen_y, camera_x, camera_y)?;
     if tx < 0 || ty < 0 || tx >= level.width() as i32 || ty >= level.height() as i32 {
         return None;

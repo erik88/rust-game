@@ -1,1 +1,0 @@
-- [x] When directional blocks collide, after they have stopped they should be destroyed in 1 second.

@@ -27,15 +27,25 @@ When `VISUALIZE_TEST=1` is set:
 
 ## Available Tests
 
+List all engine integration tests (any test using `TestRunner` will open a window when `VISUALIZE_TEST=1` is set):
+
+```bash
+cargo test --test game_tests -- --list
+```
+
+Notable visualizable tests include:
 - `test_player_falls_and_lands_on_tile` - Watch player fall and land
 - `test_player_rides_horizontally_moving_platform` - See platform movement
 - `test_player_on_decaying_block_falls_through` - Observe block decay
 - `test_moving_platform_pushes_player` - See platform pushing mechanics
 - `test_player_standing_on_solid_and_death_block_survives` - Test death block edge cases
-- `test_player_intersecting_death_block_dies` - See death and respawn
+- `test_player_intersecting_death_block_dies` - See death animation
 - `test_holding_jump_produces_high_jump` - Watch variable jump height
-- `test_player_jumps_against_platform_direction_while_being_pushed` - Complex platform interaction
 - `test_downward_platform_stays_inactive_while_player_on_solid_ground` - Platform activation logic
+- `test_downward_platform_activates_when_player_only_half_supported` - Half-supported platform activation
+- `test_player_falls_through_phased_out_periodic_tile` - Periodic tile phasing
+- `test_unstick_lets_player_walk_away_from_newly_solid_periodic_tile` - Periodic tile corner unsticking
+- `test_player_rides_path_block_along_open_path` - Path-block riding
 
 ## Tips
 

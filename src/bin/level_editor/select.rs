@@ -2,8 +2,8 @@
 //! it elsewhere in the grid, keeping exit routing consistent for any doors
 //! that travel with the block.
 
-use rustgamex::level::LevelData;
-use rustgamex::tiles::{self, TilePos};
+use rustgame::level::LevelData;
+use rustgame::tiles::{self, TilePos};
 
 use crate::tools::reconcile_exit;
 
@@ -76,8 +76,8 @@ pub fn clamp_move_target(
 /// Move (or, when `copy`, copy) the block of tiles in `sel` so its top-left lands
 /// at `target`. Both `sel` and `target` must lie fully inside the grid. Exit
 /// routing for every touched cell is reconciled afterwards so the level stays
-/// loadable; a moved door keeps its cell's routing only if it does not leave that
-/// cell, otherwise it is re-routed to `default_dest`.
+/// loadable, preserving the custom destination of any moved or copied door
+/// (falling back to `default_dest` only if it had none).
 pub fn move_selection(
     level: &mut LevelData,
     sel: Selection,
@@ -86,11 +86,19 @@ pub fn move_selection(
     default_dest: &str,
 ) {
     let (w, h) = (sel.width(), sel.height());
-    // Snapshot the block first: source and target may overlap.
+    // Snapshot both tiles and any door destinations first: source and target
+    // may overlap.
     let mut cells = vec![vec![tiles::EMPTY; w]; h];
-    for (r, row) in cells.iter_mut().enumerate() {
-        for (c, cell) in row.iter_mut().enumerate() {
-            *cell = level.tiles[sel.min.1 + r][sel.min.0 + c];
+    let mut saved_dests: Vec<Vec<Option<String>>> = vec![vec![None; w]; h];
+    for r in 0..h {
+        for c in 0..w {
+            let src = (sel.min.0 + c, sel.min.1 + r);
+            cells[r][c] = level.tiles[src.1][src.0];
+            saved_dests[r][c] = level
+                .exits
+                .iter()
+                .find(|e| e.tile == src)
+                .map(|e| e.dest.clone());
         }
     }
 
@@ -117,6 +125,18 @@ pub fn move_selection(
     for cell in touched {
         reconcile_exit(level, cell, default_dest);
     }
+
+    // Restore each moved/copied door's original custom destination.
+    for (r, row) in saved_dests.into_iter().enumerate() {
+        for (c, dest) in row.into_iter().enumerate() {
+            if let Some(dest) = dest {
+                let cell = (target.0 + c, target.1 + r);
+                if let Some(exit) = level.exits.iter_mut().find(|e| e.tile == cell) {
+                    exit.dest = dest;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -124,7 +144,7 @@ mod tests {
     use super::*;
     use crate::testutil::{click_at, empty_level};
     use crate::tools::{Tool, apply_tool};
-    use rustgamex::level;
+    use rustgame::level;
 
     #[test]
     fn selection_from_corners_normalises_and_measures() {
@@ -209,12 +229,12 @@ mod tests {
         let sel = Selection::at((3, 3), 1, 1);
         move_selection(&mut level, sel, (6, 6), false, "level09");
 
-        // The exit follows the door to its new cell, re-routed to the default.
+        // The exit follows the door to its new cell and preserves its destination.
         assert_eq!(
             level.exits,
             vec![level::ExitDoor {
                 tile: (6, 6),
-                dest: "level09".to_string()
+                dest: "level02".to_string()
             }]
         );
     }

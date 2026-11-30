@@ -68,6 +68,8 @@ pub const SECRET_EXIT_OPEN: u32 = 20;
 
 /// Number of 40px sprites per row in tilemap.png.
 pub const SHEET_COLUMNS: u32 = 6;
+/// Number of 40px sprite rows in tilemap.png (240x280 sheet).
+pub const SHEET_ROWS: u32 = 7;
 
 /// Top-left pixel coordinate of the sprite at a 1-based sheet index, laid out
 /// left-to-right then top-to-bottom (index 1 = (0,0), index 7 = (0,40)). Unlike
@@ -82,8 +84,8 @@ pub fn sheet_src_xy(index: u32) -> SpriteXy {
 }
 
 /// Top-left pixel coordinate of a tile's graphic within tilemap.png. The sheet
-/// is 240x240 (six 40px tiles per row); these are the literal positions of each
-/// sprite rather than offsets derived from the tile index.
+/// is 240x280 (six 40px tiles per row, seven rows); these are the literal
+/// positions of each sprite rather than offsets derived from the tile index.
 pub fn tile_src_xy(tile_id: u32) -> SpriteXy {
     match tile_id {
         SOLID => (0, 0),
@@ -108,11 +110,22 @@ pub fn tile_src_xy(tile_id: u32) -> SpriteXy {
     }
 }
 
-/// Whether the player and moving platforms collide with this tile type
+/// Whether the player and moving platforms collide with this tile type.
+/// Uses an explicit allowlist so new non-solid or render-only tile ids cannot
+/// accidentally become solid.
 pub fn is_solid(tile_type: u32) -> bool {
-    !matches!(
+    matches!(
         tile_type,
-        EMPTY | DEATH | PERIODIC_GHOST | EXIT | COIN | SECRET_EXIT | RED_COIN
+        SOLID
+            | CRUMBLE
+            | CRUMBLE_CRACKED
+            | CRUMBLE_VERY_CRACKED
+            | PERIODIC_SOLID
+            | MOVE_UP
+            | MOVE_RIGHT
+            | MOVE_DOWN
+            | MOVE_LEFT
+            | PATH_BLOCK
     )
 }
 

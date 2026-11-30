@@ -346,16 +346,12 @@ impl TileMap {
 
     /// Every tile of the given type currently in the grid, with its position.
     pub fn tiles_of_type(&self, t: u32) -> impl Iterator<Item = Tile> + '_ {
-        self.tiles
-            .iter()
-            .flatten()
-            .enumerate()
-            .filter(move |(_, tile_type)| **tile_type == t)
-            .map(|(index, &tile_type)| Tile {
-                tile_type,
-                x: index % self.width,
-                y: index / self.width,
-            })
+        self.tiles.iter().enumerate().flat_map(move |(y, row)| {
+            row.iter()
+                .enumerate()
+                .filter(move |&(_, &tile_type)| tile_type == t)
+                .map(move |(x, &tile_type)| Tile { tile_type, x, y })
+        })
     }
 
     /// Every block the player physically interacts with: the one-shot moving
@@ -384,17 +380,16 @@ impl TileMap {
     /// shared clock, so they blink in a predictable rhythm
     fn update_periodic_tiles(&mut self, delta_time: f32) {
         self.periodic_timer += delta_time;
-        if self.periodic_timer < PERIODIC_TILE_INTERVAL {
-            return;
-        }
-        self.periodic_timer -= PERIODIC_TILE_INTERVAL;
+        while self.periodic_timer >= PERIODIC_TILE_INTERVAL {
+            self.periodic_timer -= PERIODIC_TILE_INTERVAL;
 
-        for row in &mut self.tiles {
-            for tile in row.iter_mut() {
-                match *tile {
-                    tiles::PERIODIC_SOLID => *tile = tiles::PERIODIC_GHOST,
-                    tiles::PERIODIC_GHOST => *tile = tiles::PERIODIC_SOLID,
-                    _ => {}
+            for row in &mut self.tiles {
+                for tile in row.iter_mut() {
+                    match *tile {
+                        tiles::PERIODIC_SOLID => *tile = tiles::PERIODIC_GHOST,
+                        tiles::PERIODIC_GHOST => *tile = tiles::PERIODIC_SOLID,
+                        _ => {}
+                    }
                 }
             }
         }
@@ -469,12 +464,13 @@ impl TileMap {
                 continue;
             }
 
-            // Stop the platform when it overlaps a solid tile
-            let tile_size = TILE_SIZE as i32;
-            let left = platform.x as i32 / tile_size;
-            let right = ((platform.x + TILE_SIZE) as i32 - 1) / tile_size;
-            let top = platform.y as i32 / tile_size;
-            let bottom = ((platform.y + TILE_SIZE) as i32 - 1) / tile_size;
+            // Stop the platform when it overlaps a solid tile. Use floor() so
+            // negative coordinates don't truncate toward zero and falsely hit
+            // column/row 0 after exiting the top/left edge.
+            let left = (platform.x / TILE_SIZE).floor() as i32;
+            let right = ((platform.x + TILE_SIZE - 1.0) / TILE_SIZE).floor() as i32;
+            let top = (platform.y / TILE_SIZE).floor() as i32;
+            let bottom = ((platform.y + TILE_SIZE - 1.0) / TILE_SIZE).floor() as i32;
 
             let mut collided = false;
             for ty in top..=bottom {
@@ -711,28 +707,20 @@ impl TileMap {
         sdl2::rect::Rect::new(x, y, TILE_SIZE as u32, TILE_SIZE as u32)
     }
 
-    /// Pixel coordinate of the coin sprite to draw this frame: the idle shimmer
-    /// flashes its two extra sprites at the start of each cycle, then rests on
-    /// the normal coin graphic for the remainder.
-    fn coin_sprite(&self) -> tiles::SpriteXy {
+    /// Pixel coordinate of a coin sprite (gold or red) to draw this frame: the
+    /// idle shimmer flashes its two extra sprites at the start of each cycle,
+    /// then rests on the base coin graphic for the remainder.
+    fn coin_shimmer_sprite(
+        &self,
+        base_tile: u32,
+        shimmer: [tiles::SpriteXy; 2],
+    ) -> tiles::SpriteXy {
         if self.coin_timer < COIN_ANIM_FRAME {
-            COIN_SHIMMER_SPRITES[0]
+            shimmer[0]
         } else if self.coin_timer < COIN_ANIM_FRAME * 2.0 {
-            COIN_SHIMMER_SPRITES[1]
+            shimmer[1]
         } else {
-            tiles::tile_src_xy(tiles::COIN)
-        }
-    }
-
-    /// Pixel coordinate of the red coin sprite to draw this frame, mirroring the
-    /// gold [`coin_sprite`](Self::coin_sprite) idle shimmer on the same clock.
-    fn red_coin_sprite(&self) -> tiles::SpriteXy {
-        if self.coin_timer < COIN_ANIM_FRAME {
-            RED_COIN_SHIMMER_SPRITES[0]
-        } else if self.coin_timer < COIN_ANIM_FRAME * 2.0 {
-            RED_COIN_SHIMMER_SPRITES[1]
-        } else {
-            tiles::tile_src_xy(tiles::RED_COIN)
+            tiles::tile_src_xy(base_tile)
         }
     }
 
@@ -759,18 +747,25 @@ impl TileMap {
         camera_x: i32,
         camera_y: i32,
     ) {
-        // Calculate which tiles are visible
+        // Calculate which tiles are visible (both horizontally and vertically).
         let tile_size = TILE_SIZE as i32;
-        let start_col = (camera_x / tile_size).max(0) as usize;
-        let end_col = ((camera_x + crate::SCREEN_WIDTH as i32) / tile_size + 1)
-            .min(self.width as i32) as usize;
+        let (view_w, view_h) = canvas
+            .output_size()
+            .map(|(w, h)| (w as i32, h as i32))
+            .unwrap_or((crate::SCREEN_WIDTH as i32, crate::SCREEN_HEIGHT as i32));
+        let start_col = camera_x.div_euclid(tile_size).max(0) as usize;
+        let end_col = ((camera_x + view_w).div_euclid(tile_size) + 1)
+            .clamp(0, self.width as i32) as usize;
+        let start_row = camera_y.div_euclid(tile_size).max(0) as usize;
+        let end_row = ((camera_y + view_h).div_euclid(tile_size) + 1)
+            .clamp(0, self.height as i32) as usize;
 
         // Once all coins of a kind are collected, that door type shows its open
         // sprite: gold coins open the normal doors, red coins the secret ones.
         let doors_open = self.doors_open();
         let secret_doors_open = self.secret_doors_open();
 
-        for row in 0..self.height {
+        for row in start_row..end_row {
             for col in start_col..end_col {
                 let tile_id = self.tiles[row][col];
                 if tile_id == tiles::EMPTY {
@@ -799,9 +794,9 @@ impl TileMap {
                 // sprites, and a death tile the player just hit shows its
                 // angry-face sprite until the level resets on respawn.
                 let sprite = if sprite_id == tiles::COIN {
-                    self.coin_sprite()
+                    self.coin_shimmer_sprite(tiles::COIN, COIN_SHIMMER_SPRITES)
                 } else if sprite_id == tiles::RED_COIN {
-                    self.red_coin_sprite()
+                    self.coin_shimmer_sprite(tiles::RED_COIN, RED_COIN_SHIMMER_SPRITES)
                 } else if sprite_id == tiles::DEATH
                     && self.triggered_death_tiles.contains(&(col, row))
                 {
@@ -810,9 +805,7 @@ impl TileMap {
                     tiles::tile_src_xy(sprite_id)
                 };
 
-                canvas
-                    .copy(texture, Some(self.sprite_rect(sprite)), Some(dst_rect))
-                    .unwrap();
+                let _ = canvas.copy(texture, Some(self.sprite_rect(sprite)), Some(dst_rect));
             }
         }
 
@@ -846,9 +839,7 @@ impl TileMap {
                 None => tiles::tile_src_xy(platform.tile_type),
             };
 
-            canvas
-                .copy(texture, Some(self.sprite_rect(sprite)), Some(dst_rect))
-                .unwrap();
+            let _ = canvas.copy(texture, Some(self.sprite_rect(sprite)), Some(dst_rect));
         }
 
         // Coin-collection sparkles play their frames in sequence at the tile
@@ -865,9 +856,7 @@ impl TileMap {
                 TILE_SIZE as u32,
                 TILE_SIZE as u32,
             );
-            canvas
-                .copy(texture, Some(src_rect), Some(dst_rect))
-                .unwrap();
+            let _ = canvas.copy(texture, Some(src_rect), Some(dst_rect));
         }
     }
 
@@ -900,9 +889,7 @@ impl TileMap {
                 TILE_SIZE as u32,
                 TILE_SIZE as u32,
             );
-            canvas
-                .copy(texture, Some(src_rect), Some(dst_rect))
-                .unwrap();
+            let _ = canvas.copy(texture, Some(src_rect), Some(dst_rect));
         }
     }
 
@@ -923,9 +910,7 @@ impl TileMap {
                 TILE_SIZE as u32,
             );
             let sprite = tiles::sheet_src_xy(deco.sprite);
-            canvas
-                .copy(texture, Some(self.sprite_rect(sprite)), Some(dst_rect))
-                .unwrap();
+            let _ = canvas.copy(texture, Some(self.sprite_rect(sprite)), Some(dst_rect));
         }
     }
 }

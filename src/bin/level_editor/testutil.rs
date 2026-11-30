@@ -1,7 +1,7 @@
 //! Shared helpers for the editor's unit tests.
 
-use rustgamex::level::LevelData;
-use rustgamex::tiles::TILE_SIZE;
+use rustgame::level::LevelData;
+use rustgame::tiles::TILE_SIZE;
 
 use crate::layout::TILE_AREA_TOP;
 

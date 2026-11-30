@@ -3,25 +3,43 @@
 // output, and this has no effect on other platforms.
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
-use rustgamex::engine::{GameEngine, OnDeath};
-use rustgamex::input::{InputSource, SdlInput};
-use rustgamex::level;
-use rustgamex::texture::load_png_texture;
-use rustgamex::tiles::TILE_SIZE;
-use rustgamex::time::{RealTime, TimeProvider};
-use rustgamex::{SCREEN_HEIGHT, SCREEN_WIDTH};
+use rustgame::engine::{GameEngine, OnDeath};
+use rustgame::input::{InputSource, SdlInput};
+use rustgame::level;
+use rustgame::texture::load_png_texture;
+use rustgame::tiles::TILE_SIZE;
+use rustgame::time::{RealTime, TimeProvider};
+use rustgame::{SCREEN_HEIGHT, SCREEN_WIDTH};
 
-fn parse_args() -> (usize, String) {
-    let args: Vec<String> = std::env::args().collect();
-    let start = args.iter()
-        .position(|a| a == "--start-level")
-        .and_then(|i| args.get(i + 1)?.parse().ok())
-        .unwrap_or(0);
-    let levels_dir = args.iter()
-        .position(|a| a == "--levels-dir")
-        .and_then(|i| args.get(i + 1).cloned())
-        .unwrap_or_else(|| "levels".to_string());
-    (start, levels_dir)
+fn parse_args() -> Result<(usize, String), String> {
+    let mut args = std::env::args().skip(1);
+    let mut start = 0usize;
+    let mut levels_dir = "levels".to_string();
+
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--start-level" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--start-level requires a level index".to_string())?;
+                start = val
+                    .parse()
+                    .map_err(|_| format!("invalid --start-level value '{val}'"))?;
+            }
+            "--levels-dir" => {
+                levels_dir = args
+                    .next()
+                    .ok_or_else(|| "--levels-dir requires a directory path".to_string())?;
+            }
+            other => {
+                return Err(format!(
+                    "unknown argument '{other}' (expected --start-level <index> or --levels-dir <dir>)"
+                ));
+            }
+        }
+    }
+
+    Ok((start, levels_dir))
 }
 
 fn set_window_title(canvas: &mut sdl2::render::WindowCanvas, engine: &GameEngine) {
@@ -54,6 +72,9 @@ fn main() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     chdir_to_bundle_resources();
 
+    // Parse CLI flags before creating the window so bad arguments fail fast.
+    let (start, levels_dir) = parse_args()?;
+
     // Initialize SDL2
     let sdl_context = sdl2::init()?;
     let video_subsystem = sdl_context.video()?;
@@ -81,7 +102,6 @@ fn main() -> Result<(), String> {
     let tilemap_texture = load_png_texture(&texture_creator, "tilemap.png")?;
 
     // Create game engine with all levels from the levels/ directory
-    let (start, levels_dir) = parse_args();
     let mut engine =
         GameEngine::from_levels_at(level::load_dir(&levels_dir)?, start, OnDeath::Respawn)?;
 

@@ -95,6 +95,9 @@ const EXIT_FRAMES: usize = 3;
 // a platform travels in one frame (100 px/s * delta_time), or the player loses
 // his footing on a slow frame and the platform passes through him.
 const PLATFORM_RIDE_TOLERANCE: f32 = 6.0;
+// Horizontal penetration tolerance for detecting a side-pushing platform,
+// matching PLATFORM_RIDE_TOLERANCE so slow frames don't overshoot the check.
+const PLATFORM_SIDE_PUSH_TOLERANCE: f32 = 6.0;
 
 /// True if feet at `player_bottom` are within riding tolerance of a
 /// platform's top edge
@@ -215,13 +218,12 @@ impl Player {
                 if let Some(&(depth, dx, dy)) = candidates
                     .iter()
                     .filter(|&&(d, _, _)| d > 0.0)
-                    .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap())
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    && depth < best_depth
                 {
-                    if depth < best_depth {
-                        best_depth = depth;
-                        best_dx = dx;
-                        best_dy = dy;
-                    }
+                    best_depth = depth;
+                    best_dx = dx;
+                    best_dy = dy;
                 }
             }
         }
@@ -354,16 +356,18 @@ impl Player {
         // Store previous ground state
         self.was_on_ground = self.on_ground;
 
-        // Horizontal movement
-        self.vel_x = 0.0;
-        if input.left {
-            self.vel_x = -PLAYER_SPEED;
-            self.facing_right = false;
-        }
-        if input.right {
-            self.vel_x = PLAYER_SPEED;
-            self.facing_right = true;
-        }
+        // Horizontal movement (holding both directions cancels out)
+        self.vel_x = match (input.left, input.right) {
+            (true, false) => {
+                self.facing_right = false;
+                -PLAYER_SPEED
+            }
+            (false, true) => {
+                self.facing_right = true;
+                PLAYER_SPEED
+            }
+            _ => 0.0,
+        };
 
         // Variable jump height: if player releases jump while going up, cut the jump short
         if !input.jump && self.vel_y < 0.0 {
@@ -441,7 +445,9 @@ impl Player {
 
         // Clamp player to level bounds
         let level_width = tilemap.width as f32 * TILE_SIZE;
-        self.x = self.x.max(0.0).min(level_width - self.width as f32);
+        self.x = self
+            .x
+            .clamp(0.0, (level_width - self.width as f32).max(0.0));
 
         // Jump logic (after collision so we know if we just landed)
         let just_landed = !self.was_on_ground && self.on_ground;
@@ -665,18 +671,13 @@ impl Player {
     }
 
     fn touch_tiles(&self, tilemap: &mut TileMap) {
-        let player_left = self.x as i32;
-        let player_right = (self.x + self.width as f32) as i32;
-        let player_top = self.y as i32;
-        let player_bottom = (self.y + self.height as f32) as i32;
-
-        // Touch all tiles the player overlaps or is standing on
-        // Don't subtract 1 here so we include tiles the player is exactly touching
-        let tile_size = TILE_SIZE as i32;
-        let top_tile = player_top / tile_size;
-        let bottom_tile = player_bottom / tile_size;
-        let left_tile = player_left / tile_size;
-        let right_tile = player_right / tile_size;
+        // Touch all tiles the player overlaps or is standing on.
+        // Don't subtract 1 here so we include tiles the player is exactly touching,
+        // and use floor() so negative coordinates don't truncate toward zero.
+        let top_tile = (self.y / TILE_SIZE).floor() as i32;
+        let bottom_tile = ((self.y + self.height as f32) / TILE_SIZE).floor() as i32;
+        let left_tile = (self.x / TILE_SIZE).floor() as i32;
+        let right_tile = ((self.x + self.width as f32) / TILE_SIZE).floor() as i32;
 
         for ty in top_tile..=bottom_tile {
             for tx in left_tile..=right_tile {
@@ -716,8 +717,8 @@ impl Player {
     }
 
     /// One pass over all platforms, classifying how each touches the player.
-    /// The scan stops at the first platform the player is riding; a side push
-    /// found before it is kept.
+    /// Continues scanning after finding a riding platform so a second platform
+    /// pushing from the side is detected regardless of platform iteration order.
     fn scan_platform_contacts(&self, tilemap: &TileMap) -> PlatformContacts {
         let player_left = self.x;
         let player_right = self.x + self.width as f32;
@@ -733,7 +734,7 @@ impl Player {
 
         for platform in tilemap.platforms() {
             // Check if player's feet are touching the top of the platform
-            if self.feet_on_platform(platform) && self.vel_y >= 0.0 {
+            if contacts.riding.is_none() && self.feet_on_platform(platform) && self.vel_y >= 0.0 {
                 // Player is standing on this platform. Activate it once he is
                 // entirely on top, or as soon as it is his only support (he is
                 // not also resting on solid ground) - otherwise a player still
@@ -741,18 +742,19 @@ impl Player {
                 if !platform.is_active()
                     && (self.fully_on_platform(platform) || !supported_by_ground)
                 {
-                    let px = (platform.x / TILE_SIZE) as i32;
-                    let py = (platform.y / TILE_SIZE) as i32;
+                    let px = (platform.x / TILE_SIZE).floor() as i32;
+                    let py = (platform.y / TILE_SIZE).floor() as i32;
                     contacts.activate = Some((px, py));
                 }
 
-                // Store platform info to move player
+                // Store platform info to move player, and keep scanning so any
+                // *other* platform pushing the player's side is still caught.
                 contacts.riding = Some((platform.vel_x, platform.y));
-                break;
+                continue;
             }
 
             // Check if horizontally moving platform is beside the player and should push them
-            if platform.is_active() && platform.vel_x.abs() > 0.01 {
+            if contacts.side_push.is_none() && platform.is_active() && platform.vel_x.abs() > 0.01 {
                 let platform_rect = platform.rect();
                 let platform_left = platform_rect.position.x;
                 let platform_right = platform_rect.position.x + platform_rect.size.x;
@@ -762,18 +764,15 @@ impl Player {
                     && player_top < platform_rect.position.y + platform_rect.size.y;
 
                 if vertical_overlap {
-                    // Platform moving right, check if it's to the left of player
-                    if platform.vel_x > 0.0
+                    // Platform moving right (to the left of player) or moving
+                    // left (to the right of player).
+                    let pushing_from_left = platform.vel_x > 0.0
                         && platform_right >= player_left - 2.0
-                        && platform_right <= player_left + 2.0
-                    {
-                        contacts.side_push = Some(platform.vel_x);
-                    }
-                    // Platform moving left, check if it's to the right of player
-                    else if platform.vel_x < 0.0
+                        && platform_right <= player_left + PLATFORM_SIDE_PUSH_TOLERANCE;
+                    let pushing_from_right = platform.vel_x < 0.0
                         && platform_left <= player_right + 2.0
-                        && platform_left >= player_right - 2.0
-                    {
+                        && platform_left >= player_right - PLATFORM_SIDE_PUSH_TOLERANCE;
+                    if pushing_from_left || pushing_from_right {
                         contacts.side_push = Some(platform.vel_x);
                     }
                 }
@@ -916,17 +915,15 @@ impl Player {
             self.height,
         );
 
-        canvas
-            .copy_ex(
-                texture,
-                Some(src_rect),
-                Some(dst_rect),
-                0.0,
-                None,
-                !self.facing_right,
-                false,
-            )
-            .unwrap();
+        let _ = canvas.copy_ex(
+            texture,
+            Some(src_rect),
+            Some(dst_rect),
+            0.0,
+            None,
+            !self.facing_right,
+            false,
+        );
     }
 }
 

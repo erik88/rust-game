@@ -20,10 +20,12 @@
 //!
 //! Every door tile - a normal `E` and a secret `S` alike - must be routed by
 //! exactly one `exit:` header line, giving the door's `x,y` tile position, `->`,
-//! and the destination level id. The destination must name a level that exists
-//! in the loaded set. A secret `S` door differs only in gameplay: it is drawn
-//! with the secret-door sprite and opens once every *red* coin (`R`) is
-//! collected, rather than every gold coin (`C`).
+//! and the destination level id. When loading a directory with [`load_dir`], a
+//! destination that isn't present in the loaded set emits a warning and falls
+//! back to restarting the level at runtime (so single-level previews still work).
+//! A secret `S` door differs only in gameplay: it is drawn with the secret-door
+//! sprite and opens once every *red* coin (`R`) is collected, rather than every
+//! gold coin (`C`).
 //!
 //! A `block:` header defines a platform that moves along a path of control
 //! points (`x,y` tile coordinates). Consecutive points must be strictly
@@ -131,9 +133,9 @@ pub struct LevelData {
     pub tiles: Vec<Vec<u32>>,
     /// Path-following moving blocks defined by `block:` header lines.
     pub path_blocks: Vec<PathBlock>,
-    /// Render-only decorative sprites defined by `deco:` header lines.
+    /// Render-only decorative sprites defined by `deco:` / `fgdeco:` header lines.
     pub decorations: Vec<Decoration>,
-    /// Where each exit door leads, one per `E` tile, set by `exit:` header lines.
+    /// Where each exit door leads, one per door tile (`E` or `S`), set by `exit:` header lines.
     pub exits: Vec<ExitDoor>,
 }
 
@@ -155,7 +157,13 @@ impl LevelData {
                 }
                 if let Some((key, value)) = trimmed.split_once(':') {
                     match key.trim() {
-                        "id" => id = value.trim().to_string(),
+                        "id" => {
+                            let val = value.trim();
+                            if val.split_whitespace().count() > 1 {
+                                return Err(format!("level id '{}' cannot contain whitespace", val));
+                            }
+                            id = val.to_string();
+                        }
                         "name" => name = value.trim().to_string(),
                         "exit" => exits.push(parse_exit(value.trim())?),
                         "block" => path_blocks.push(parse_path_block(value.trim())?),
@@ -206,10 +214,7 @@ impl LevelData {
                             return Err("level has more than one spawn point 'P'".to_string());
                         }
                         // Center the player horizontally in the tile, feet on its floor
-                        spawn = Some((
-                            x as f32 * TILE_SIZE + (TILE_SIZE - PLAYER_WIDTH as f32) / 2.0,
-                            y as f32 * TILE_SIZE + TILE_SIZE - PLAYER_HEIGHT as f32,
-                        ));
+                        spawn = Some(Self::spawn_pixels((x, y)));
                         tiles::EMPTY
                     }
                     other => {
@@ -320,10 +325,17 @@ impl LevelData {
         out
     }
 
+    /// Pixel coordinates (top-left of the player) for spawning in the given
+    /// tile: centered horizontally with feet resting on the tile's floor.
+    pub fn spawn_pixels((x, y): TilePos) -> (f32, f32) {
+        (
+            x as f32 * TILE_SIZE + (TILE_SIZE - PLAYER_WIDTH as f32) / 2.0,
+            y as f32 * TILE_SIZE + TILE_SIZE - PLAYER_HEIGHT as f32,
+        )
+    }
+
     /// The spawn point expressed in tile coordinates (the inverse of the pixel
-    /// placement [`parse`] computes for a `P`).
-    ///
-    /// [`parse`]: LevelData::parse
+    /// placement [`spawn_pixels`](Self::spawn_pixels) computes for a `P`).
     pub fn spawn_tile(&self) -> TilePos {
         let x = (self.spawn.0 - (TILE_SIZE - PLAYER_WIDTH as f32) / 2.0) / TILE_SIZE;
         let y = (self.spawn.1 - (TILE_SIZE - PLAYER_HEIGHT as f32)) / TILE_SIZE;
@@ -341,7 +353,8 @@ impl LevelData {
     }
 
     /// Add a row or column of empty tiles along the given edge. Inserting at the
-    /// top or left shifts the existing content (and the spawn) to keep it put.
+    /// top or left shifts the existing content (spawn, exits, path blocks, and
+    /// decorations) to keep everything aligned with the grid.
     pub fn grow(&mut self, edge: Edge) {
         match edge {
             Edge::Top => {
@@ -349,6 +362,14 @@ impl LevelData {
                 self.tiles.insert(0, vec![tiles::EMPTY; width]);
                 self.spawn.1 += TILE_SIZE;
                 self.shift_decorations(0.0, TILE_SIZE);
+                for exit in &mut self.exits {
+                    exit.tile.1 += 1;
+                }
+                for block in &mut self.path_blocks {
+                    for pt in &mut block.points {
+                        pt.1 += 1;
+                    }
+                }
             }
             Edge::Bottom => {
                 let width = self.width();
@@ -360,6 +381,14 @@ impl LevelData {
                 }
                 self.spawn.0 += TILE_SIZE;
                 self.shift_decorations(TILE_SIZE, 0.0);
+                for exit in &mut self.exits {
+                    exit.tile.0 += 1;
+                }
+                for block in &mut self.path_blocks {
+                    for pt in &mut block.points {
+                        pt.0 += 1;
+                    }
+                }
             }
             Edge::Right => {
                 for row in &mut self.tiles {
@@ -371,7 +400,9 @@ impl LevelData {
 
     /// Remove the row or column along the given edge. Returns false (leaving the
     /// level untouched) when it would shrink the grid below 1x1. The spawn is
-    /// clamped back inside the grid if its row or column is removed.
+    /// clamped back inside the grid if its row or column is removed, exits on
+    /// the removed edge are dropped, and remaining exits / path blocks /
+    /// decorations are shifted or clamped to stay valid and in bounds.
     pub fn shrink(&mut self, edge: Edge) -> bool {
         match edge {
             Edge::Top | Edge::Bottom if self.height() <= 1 => return false,
@@ -383,9 +414,21 @@ impl LevelData {
                 self.tiles.remove(0);
                 self.spawn.1 -= TILE_SIZE;
                 self.shift_decorations(0.0, -TILE_SIZE);
+                self.exits.retain_mut(|exit| {
+                    if exit.tile.1 == 0 {
+                        false
+                    } else {
+                        exit.tile.1 -= 1;
+                        true
+                    }
+                });
+                self.transform_path_blocks(|(x, y)| (x, y.saturating_sub(1)));
             }
             Edge::Bottom => {
                 self.tiles.pop();
+                let new_h = self.height();
+                self.exits.retain(|exit| exit.tile.1 < new_h);
+                self.transform_path_blocks(|(x, y)| (x, y.min(new_h - 1)));
             }
             Edge::Left => {
                 for row in &mut self.tiles {
@@ -393,15 +436,39 @@ impl LevelData {
                 }
                 self.spawn.0 -= TILE_SIZE;
                 self.shift_decorations(-TILE_SIZE, 0.0);
+                self.exits.retain_mut(|exit| {
+                    if exit.tile.0 == 0 {
+                        false
+                    } else {
+                        exit.tile.0 -= 1;
+                        true
+                    }
+                });
+                self.transform_path_blocks(|(x, y)| (x.saturating_sub(1), y));
             }
             Edge::Right => {
                 for row in &mut self.tiles {
                     row.pop();
                 }
+                let new_w = self.width();
+                self.exits.retain(|exit| exit.tile.0 < new_w);
+                self.transform_path_blocks(|(x, y)| (x.min(new_w - 1), y));
             }
         }
         self.clamp_spawn();
         true
+    }
+
+    /// Remap every path block's control points (e.g. after shrinking an edge)
+    /// and drop any multi-point block whose segments collapsed or broke
+    /// axis-alignment. Single-point partial blocks (mid-edit) are kept clamped.
+    fn transform_path_blocks(&mut self, map: impl Fn(TilePos) -> TilePos) {
+        self.path_blocks.retain_mut(|block| {
+            for pt in &mut block.points {
+                *pt = map(*pt);
+            }
+            block.points.len() < 2 || path_segments_valid(&block.points, block.closed)
+        });
     }
 
     /// Offset every decoration by the given pixel delta. Used when growing or
@@ -418,10 +485,7 @@ impl LevelData {
         let (sx, sy) = self.spawn_tile();
         let x = sx.min(self.width().saturating_sub(1));
         let y = sy.min(self.height().saturating_sub(1));
-        self.spawn = (
-            x as f32 * TILE_SIZE + (TILE_SIZE - PLAYER_WIDTH as f32) / 2.0,
-            y as f32 * TILE_SIZE + TILE_SIZE - PLAYER_HEIGHT as f32,
-        );
+        self.spawn = Self::spawn_pixels((x, y));
     }
 }
 
@@ -512,6 +576,21 @@ fn validate_exits(tiles: &[Vec<u32>], exits: &[ExitDoor]) -> Result<(), String> 
     }
 
     Ok(())
+}
+
+/// Whether every consecutive segment (including the closing wrap when `closed`)
+/// moves along strictly one axis (horizontal or vertical, non-zero length).
+fn path_segments_valid(points: &[TilePos], closed: bool) -> bool {
+    let n = points.len();
+    if n < 2 {
+        return false;
+    }
+    let segments = if closed { n } else { n - 1 };
+    (0..segments).all(|i| {
+        let a = points[i];
+        let b = points[(i + 1) % n];
+        (a.0 == b.0) != (a.1 == b.1)
+    })
 }
 
 /// Parse the value of a `block:` header into a [`PathBlock`]. The value is a
@@ -671,6 +750,8 @@ pub fn load_dir_entries(dir: &str) -> Result<Vec<(std::path::PathBuf, LevelData)
     paths.sort();
 
     let mut levels = Vec::new();
+    let mut seen_ids: std::collections::HashMap<String, std::path::PathBuf> =
+        std::collections::HashMap::new();
     for path in paths {
         let text =
             std::fs::read_to_string(&path).map_err(|e| format!("{}: {}", path.display(), e))?;
@@ -682,6 +763,14 @@ pub fn load_dir_entries(dir: &str) -> Result<Vec<(std::path::PathBuf, LevelData)
             && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
         {
             level.id = stem.to_string();
+        }
+        if let Some(prev) = seen_ids.insert(level.id.clone(), path.clone()) {
+            return Err(format!(
+                "{}: duplicate level id '{}' (already defined in {})",
+                path.display(),
+                level.id,
+                prev.display()
+            ));
         }
         levels.push((path, level));
     }
@@ -993,5 +1082,56 @@ mod tests {
         assert!(!level.shrink(Edge::Right), "1x1 grid cannot shrink further");
         assert_eq!(level.width(), 1);
         assert_eq!(level.height(), 1);
+    }
+
+    #[test]
+    fn grow_and_shrink_keep_exits_and_path_blocks_in_sync() {
+        let mut level = LevelData::parse(
+            "exit: 2,0 -> next\nblock: 1,0 3,0\n\n..E.\nP111",
+        )
+        .unwrap();
+
+        // Growing top and left shifts both exits and path blocks with the grid.
+        level.grow(Edge::Top);
+        level.grow(Edge::Left);
+        assert_eq!(level.exits[0].tile, (3, 1));
+        assert_eq!(level.path_blocks[0].points, vec![(2, 1), (4, 1)]);
+        // Still round-trips cleanly through parse (validates exits & paths).
+        LevelData::parse(&level.to_text()).unwrap();
+
+        // Shrinking top/left restores the original coordinates.
+        assert!(level.shrink(Edge::Top));
+        assert!(level.shrink(Edge::Left));
+        assert_eq!(level.exits[0].tile, (2, 0));
+        assert_eq!(level.path_blocks[0].points, vec![(1, 0), (3, 0)]);
+        LevelData::parse(&level.to_text()).unwrap();
+
+        // Shrinking the top row removes the door sitting on row 0 and its exit entry.
+        assert!(level.shrink(Edge::Top));
+        assert!(level.exits.is_empty());
+        LevelData::parse(&level.to_text()).unwrap();
+    }
+
+    #[test]
+    fn shrink_drops_path_block_that_collapses_to_zero_length() {
+        let mut level = LevelData::parse("block: 0,0 0,1\n\n..\nP1").unwrap();
+        assert!(level.shrink(Edge::Bottom));
+        assert!(level.path_blocks.is_empty());
+    }
+
+    #[test]
+    fn load_dir_entries_rejects_duplicate_level_ids() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustgame_dup_id_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "id: shared\n\nP.\n11\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "id: shared\n\nP.\n11\n").unwrap();
+
+        let err = load_dir_entries(dir.to_str().unwrap()).unwrap_err();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(err.contains("duplicate level id 'shared'"), "got: {err}");
     }
 }

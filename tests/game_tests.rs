@@ -23,13 +23,13 @@
 mod fixed_time;
 
 use fixed_time::FixedTime;
-use rustgamex::SCREEN_WIDTH;
-use rustgamex::engine::{GameEngine, OnDeath};
-use rustgamex::input::{InputSource, InputState, QueuedInput};
-use rustgamex::player::Player;
-use rustgamex::tilemap::TileMap;
-use rustgamex::tiles::TILE_SIZE;
-use rustgamex::time::TimeProvider;
+use rustgame::engine::{GameEngine, OnDeath};
+use rustgame::input::{InputSource, InputState, QueuedInput};
+use rustgame::player::Player;
+use rustgame::tilemap::TileMap;
+use rustgame::tiles::TILE_SIZE;
+use rustgame::time::TimeProvider;
+use rustgame::{SCREEN_HEIGHT, SCREEN_WIDTH};
 use std::env;
 
 /// Test runner for game simulation
@@ -38,10 +38,12 @@ pub struct TestRunner {
     input_source: QueuedInput,
     time_provider: FixedTime,
     visualize: bool,
-    sdl_context: Option<sdl2::Sdl>,
-    canvas: Option<sdl2::render::WindowCanvas>,
+    // Drop order matters: textures must be destroyed before the canvas/renderer
+    // and SDL context that own them. Rust drops fields in declaration order.
     character_texture: Option<sdl2::render::Texture<'static>>,
     tilemap_texture: Option<sdl2::render::Texture<'static>>,
+    canvas: Option<sdl2::render::WindowCanvas>,
+    sdl_context: Option<sdl2::Sdl>,
 }
 
 impl TestRunner {
@@ -57,17 +59,17 @@ impl TestRunner {
                 input_source: QueuedInput::new(),
                 time_provider: FixedTime::new(),
                 visualize: false,
-                sdl_context: None,
-                canvas: None,
                 character_texture: None,
                 tilemap_texture: None,
+                canvas: None,
+                sdl_context: None,
             }
         }
     }
 
     /// Create a new test runner with visualization enabled
     fn new_visualized(engine: GameEngine) -> Self {
-        use rustgamex::texture::load_png_texture;
+        use rustgame::texture::load_png_texture;
 
         // Initialize SDL2
         let sdl_context = sdl2::init().expect("Failed to initialize SDL2");
@@ -75,7 +77,7 @@ impl TestRunner {
 
         // Create a window
         let window = video_subsystem
-            .window("Test Visualization", 800, 600)
+            .window("Test Visualization", SCREEN_WIDTH, SCREEN_HEIGHT)
             .position_centered()
             .build()
             .expect("Failed to create window");
@@ -90,14 +92,14 @@ impl TestRunner {
         // Get the texture creator
         let texture_creator = canvas.texture_creator();
 
-        // Load textures - we need to leak them to get 'static lifetime
-        // This is okay for tests since they're short-lived
         let character_texture = load_png_texture(&texture_creator, "character.png")
             .expect("Failed to load character.png");
         let tilemap_texture =
             load_png_texture(&texture_creator, "tilemap.png").expect("Failed to load tilemap.png");
 
-        // Transmute to 'static - this is safe because we're holding the SDL context
+        // SAFETY: `character_texture` and `tilemap_texture` are declared before
+        // `canvas` and `sdl_context` in `TestRunner`, so Rust always drops the
+        // textures before the renderer and SDL context are torn down.
         let character_texture: sdl2::render::Texture<'static> =
             unsafe { std::mem::transmute(character_texture) };
         let tilemap_texture: sdl2::render::Texture<'static> =
@@ -108,10 +110,10 @@ impl TestRunner {
             input_source: QueuedInput::new(),
             time_provider: FixedTime::new(),
             visualize: true,
-            sdl_context: Some(sdl_context),
-            canvas: Some(canvas),
             character_texture: Some(character_texture),
             tilemap_texture: Some(tilemap_texture),
+            canvas: Some(canvas),
+            sdl_context: Some(sdl_context),
         }
     }
 
@@ -131,23 +133,25 @@ impl TestRunner {
             &self.character_texture,
             &self.tilemap_texture,
         ) {
-            // Camera follows player
+            // Camera follows player, matching main.rs
             let player = self.engine.player();
             let tilemap = self.engine.tilemap();
-            let screen_w = SCREEN_WIDTH as i32;
+            let (screen_w, screen_h) = (SCREEN_WIDTH as i32, SCREEN_HEIGHT as i32);
             let level_width = tilemap.width as i32 * TILE_SIZE as i32;
+            let level_height = tilemap.height as i32 * TILE_SIZE as i32;
             let max_camera_x = (level_width - screen_w).max(0);
+            let max_camera_y = (level_height - screen_h).max(0);
             let camera_x = (player.x as i32 - screen_w / 2).max(0).min(max_camera_x);
+            let camera_y = (player.y as i32 - screen_h / 2).max(0).min(max_camera_y);
 
             // Clear the canvas with sky blue background
             canvas.set_draw_color(sdl2::pixels::Color::RGB(135, 206, 235));
             canvas.clear();
 
-            // Render tilemap
-            tilemap.render(canvas, tilemap_tex, camera_x, 0);
-
-            // Render player
-            player.render(canvas, character_tex, camera_x, 0);
+            // Render tilemap, player, and foreground layer (decorations + death sparkles)
+            tilemap.render(canvas, tilemap_tex, camera_x, camera_y);
+            player.render(canvas, character_tex, camera_x, camera_y);
+            tilemap.render_foreground(canvas, tilemap_tex, camera_x, camera_y);
 
             // Present the rendered frame
             canvas.present();
@@ -425,7 +429,7 @@ mod tests {
 
     #[test]
     fn test_completing_level_advances_to_next() {
-        use rustgamex::level::LevelData;
+        use rustgame::level::LevelData;
 
         // Level 1: spawn two tiles left of the exit door, which leads to level 2
         let level1 = LevelData::parse("id: one\nexit: 2,0 -> two\n\nP.E\n111").unwrap();
@@ -480,7 +484,7 @@ mod tests {
 
     #[test]
     fn test_cannot_enter_door_from_below() {
-        use rustgamex::level::LevelData;
+        use rustgame::level::LevelData;
 
         // An open door (no coins) floating at the top, ground far below. The
         // single column means the door, the player and the floor share x.
@@ -519,9 +523,9 @@ mod tests {
 
     #[test]
     fn test_exit_animation_aligns_player_with_the_door_base() {
-        use rustgamex::level::LevelData;
-        use rustgamex::player::{PLAYER_HEIGHT, PLAYER_WIDTH};
-        use rustgamex::tiles::TILE_SIZE;
+        use rustgame::level::LevelData;
+        use rustgame::player::{PLAYER_HEIGHT, PLAYER_WIDTH};
+        use rustgame::tiles::TILE_SIZE;
 
         // Spawn one tile left of the exit door, on flat ground.
         let level = LevelData::parse("exit: 2,0 -> self\n\nP.E\n111").unwrap();
@@ -570,9 +574,9 @@ mod tests {
 
     #[test]
     fn test_collecting_all_coins_opens_the_exit() {
-        use rustgamex::geometry::rect::Rect;
-        use rustgamex::geometry::vec2d::Vec2d;
-        use rustgamex::tiles;
+        use rustgame::geometry::rect::Rect;
+        use rustgame::geometry::vec2d::Vec2d;
+        use rustgame::tiles;
 
         // A coin sitting next to an exit door.
         #[rustfmt::skip]
@@ -604,7 +608,7 @@ mod tests {
 
     #[test]
     fn test_exit_stays_closed_until_all_coins_are_collected() {
-        use rustgamex::level::LevelData;
+        use rustgame::level::LevelData;
 
         // Spawn, then a closed exit, then a coin further right, all on flat
         // ground wide enough that the player never falls off.
@@ -666,7 +670,7 @@ mod tests {
 
     #[test]
     fn test_all_shipped_level_files_parse() {
-        use rustgamex::level::LevelData;
+        use rustgame::level::LevelData;
 
         let mut count = 0;
         for entry in std::fs::read_dir("levels").expect("levels directory should exist") {
@@ -691,7 +695,7 @@ mod tests {
         // at a level that exists in it. (load_dir only warns on a dangling
         // destination so a single level can be test-played in isolation, so this
         // test asserts the stronger guarantee directly for the shipped levels.)
-        let levels = rustgamex::level::load_dir("levels")
+        let levels = rustgame::level::load_dir("levels")
             .unwrap_or_else(|e| panic!("shipped levels failed to load: {}", e));
         assert!(
             levels.iter().all(|l| !l.id.is_empty()),
@@ -715,7 +719,7 @@ mod tests {
     fn test_shipped_levels_round_trip_through_to_text() {
         // The level editor saves via LevelData::to_text; saving an unedited
         // level must not change its meaning (tiles, spawn, name).
-        use rustgamex::level::LevelData;
+        use rustgame::level::LevelData;
 
         for entry in std::fs::read_dir("levels").expect("levels directory should exist") {
             let path = entry.unwrap().path();
@@ -733,7 +737,7 @@ mod tests {
 
     #[test]
     fn test_shipped_levels_have_safe_spawn() {
-        use rustgamex::level::LevelData;
+        use rustgame::level::LevelData;
 
         for entry in std::fs::read_dir("levels").expect("levels directory should exist") {
             let path = entry.unwrap().path();
@@ -1186,8 +1190,8 @@ mod tests {
         // moment the periodic timer fires. try_unstick must eject the player
         // leftward, after which walking left should succeed.
 
-        use rustgamex::player::{PLAYER_HEIGHT, PLAYER_WIDTH};
-        use rustgamex::tiles;
+        use rustgame::player::{PLAYER_HEIGHT, PLAYER_WIDTH};
+        use rustgame::tiles;
 
         const TILE_SIZE: f32 = 40.0;
         const OVERLAP: f32 = 4.0;
@@ -1231,7 +1235,7 @@ mod tests {
 
     #[test]
     fn test_player_rides_path_block_along_open_path() {
-        use rustgamex::level::{LevelData, PathBlock};
+        use rustgame::level::{LevelData, PathBlock};
 
         // A horizontal open path block at tile row 5 (top edge at y=200),
         // travelling between tiles (1,5) and (8,5). The player starts just above

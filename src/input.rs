@@ -3,7 +3,7 @@ use sdl2::GameControllerSubsystem;
 use sdl2::controller::{Axis, Button, GameController};
 use sdl2::event::Event;
 use sdl2::keyboard::Keycode;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// The inputs the game consumes each frame. Quitting is not part of this
 /// state — it is queried separately via [`InputSource::should_quit`].
@@ -29,22 +29,16 @@ pub trait InputSource {
     fn should_quit(&self) -> bool;
 }
 
-/// Directional state from a single source (keyboard, d-pad or analog stick).
-/// Tracked separately per source so that one source releasing a direction does
-/// not clear a direction another source is still holding.
-#[derive(Debug, Default, Clone)]
-struct DirState {
-    left: bool,
-    right: bool,
-}
-
 /// Analog sticks rest near zero but rarely exactly zero, so directions only
 /// register past this magnitude (axis values span the full i16 range).
 const AXIS_DEADZONE: i16 = 8000;
 
 /// SDL-based input for production use. Handles both keyboard and game
 /// controllers; the two are merged so either can drive the game and any
-/// connected controller works.
+/// connected controller works. Individual keys, buttons and per-controller
+/// stick positions are tracked so releasing one binding (e.g. `A` while
+/// `Left` is held) or unplugging a controller never leaves inputs stuck or
+/// prematurely cleared.
 pub struct SdlInput {
     event_pump: EventPump,
     controller_subsystem: GameControllerSubsystem,
@@ -52,11 +46,11 @@ pub struct SdlInput {
     /// delivering their events; controllers are opened/closed as they are
     /// plugged in and out.
     controllers: HashMap<u32, GameController>,
-    keyboard: DirState,
-    dpad: DirState,
-    stick: DirState,
-    keyboard_jump: bool,
-    pad_jump: bool,
+    pressed_keys: HashSet<Keycode>,
+    /// Held buttons per controller instance id.
+    pressed_buttons: HashMap<u32, HashSet<Button>>,
+    /// Latest left-stick X value per controller instance id.
+    stick_x: HashMap<u32, i16>,
     prev_jump: bool,
     quit: bool,
 }
@@ -67,11 +61,9 @@ impl SdlInput {
             event_pump,
             controller_subsystem,
             controllers: HashMap::new(),
-            keyboard: DirState::default(),
-            dpad: DirState::default(),
-            stick: DirState::default(),
-            keyboard_jump: false,
-            pad_jump: false,
+            pressed_keys: HashSet::new(),
+            pressed_buttons: HashMap::new(),
+            stick_x: HashMap::new(),
             prev_jump: false,
             quit: false,
         }
@@ -89,20 +81,14 @@ impl InputSource for SdlInput {
                 } => self.quit = true,
                 Event::KeyDown {
                     keycode: Some(key), ..
-                } => match key {
-                    Keycode::Left | Keycode::A => self.keyboard.left = true,
-                    Keycode::Right | Keycode::D => self.keyboard.right = true,
-                    Keycode::Space => self.keyboard_jump = true,
-                    _ => {}
-                },
+                } => {
+                    self.pressed_keys.insert(key);
+                }
                 Event::KeyUp {
                     keycode: Some(key), ..
-                } => match key {
-                    Keycode::Left | Keycode::A => self.keyboard.left = false,
-                    Keycode::Right | Keycode::D => self.keyboard.right = false,
-                    Keycode::Space => self.keyboard_jump = false,
-                    _ => {}
-                },
+                } => {
+                    self.pressed_keys.remove(&key);
+                }
                 Event::ControllerDeviceAdded { which, .. } => {
                     if let Ok(controller) = self.controller_subsystem.open(which) {
                         self.controllers.insert(controller.instance_id(), controller);
@@ -110,37 +96,60 @@ impl InputSource for SdlInput {
                 }
                 Event::ControllerDeviceRemoved { which, .. } => {
                     self.controllers.remove(&which);
+                    self.pressed_buttons.remove(&which);
+                    self.stick_x.remove(&which);
                 }
-                Event::ControllerButtonDown { button, .. } => match button {
-                    Button::DPadLeft => self.dpad.left = true,
-                    Button::DPadRight => self.dpad.right = true,
-                    // A/B (or X/Y) all jump, so the binding feels natural on any layout.
-                    Button::A | Button::B | Button::X | Button::Y => self.pad_jump = true,
-                    Button::Start => self.quit = true,
-                    _ => {}
-                },
-                Event::ControllerButtonUp { button, .. } => match button {
-                    Button::DPadLeft => self.dpad.left = false,
-                    Button::DPadRight => self.dpad.right = false,
-                    Button::A | Button::B | Button::X | Button::Y => self.pad_jump = false,
-                    _ => {}
-                },
+                Event::ControllerButtonDown { which, button, .. } => {
+                    if button == Button::Start {
+                        self.quit = true;
+                    }
+                    self.pressed_buttons.entry(which).or_default().insert(button);
+                }
+                Event::ControllerButtonUp { which, button, .. } => {
+                    if let Some(buttons) = self.pressed_buttons.get_mut(&which) {
+                        buttons.remove(&button);
+                    }
+                }
                 Event::ControllerAxisMotion {
+                    which,
                     axis: Axis::LeftX,
                     value,
                     ..
                 } => {
-                    self.stick.left = value < -AXIS_DEADZONE;
-                    self.stick.right = value > AXIS_DEADZONE;
+                    self.stick_x.insert(which, value);
                 }
                 _ => {}
             }
         }
 
-        let jump = self.keyboard_jump || self.pad_jump;
+        let key_left = self.pressed_keys.contains(&Keycode::Left)
+            || self.pressed_keys.contains(&Keycode::A);
+        let key_right = self.pressed_keys.contains(&Keycode::Right)
+            || self.pressed_keys.contains(&Keycode::D);
+        let key_jump = self.pressed_keys.contains(&Keycode::Space);
+
+        let pad_left = self
+            .pressed_buttons
+            .values()
+            .any(|b| b.contains(&Button::DPadLeft))
+            || self.stick_x.values().any(|&v| v < -AXIS_DEADZONE);
+        let pad_right = self
+            .pressed_buttons
+            .values()
+            .any(|b| b.contains(&Button::DPadRight))
+            || self.stick_x.values().any(|&v| v > AXIS_DEADZONE);
+        // A/B (or X/Y) all jump, so the binding feels natural on any layout.
+        let pad_jump = self.pressed_buttons.values().any(|b| {
+            b.contains(&Button::A)
+                || b.contains(&Button::B)
+                || b.contains(&Button::X)
+                || b.contains(&Button::Y)
+        });
+
+        let jump = key_jump || pad_jump;
         let state = InputState {
-            left: self.keyboard.left || self.dpad.left || self.stick.left,
-            right: self.keyboard.right || self.dpad.right || self.stick.right,
+            left: key_left || pad_left,
+            right: key_right || pad_right,
             jump,
             // Edge-detect a jump press across all sources.
             jump_pressed: jump && !self.prev_jump,

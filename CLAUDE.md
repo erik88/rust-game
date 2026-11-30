@@ -29,10 +29,10 @@ Engine tests can be watched visually: `VISUALIZE_TEST=1 cargo test <name> --
 - `src/level.rs` — the ASCII level file format (`LevelData::parse` /
   `to_text`) and directory loading. The format is documented in its module doc.
 - `src/tiles.rs` — **canonical tile ids, semantics and sprite positions.**
-- `src/input.rs`, `src/time.rs`, `src/texture.rs`, `src/font.rs` — SDL glue,
+- `src/input.rs`, `src/time.rs`, `src/texture.rs` — SDL glue,
   each with a test-friendly abstraction (`InputSource`, `TimeProvider`).
 - `src/bin/level_editor/` — the level editor binary, split into `editor`
-  (state + commands), `layout`, `tools`, `path_edit`, `select`, `draw`.
+  (state + commands), `layout`, `tools`, `path_edit`, `select`, `draw`, `font`.
 - `tests/game_tests.rs` — engine-level integration tests (`TestRunner`).
 
 ## Invariants worth knowing
@@ -122,8 +122,9 @@ door tile (`E` or `S`) must be routed by an `exit:` header line** — there is n
 implicit "next level". An `exit:` line gives the door's `x,y` tile position,
 `->`, and the destination level id, e.g. `exit: 8,9 -> level02`. Whether a door
 is secret (drawn with the secret sprite, gated on red coins) is determined by
-its grid tile (`E` vs `S`), not by the exit line. Destinations are checked at
-load time, so a door that points at a missing level is a hard error.
+its grid tile (`E` vs `S`), not by the exit line. Duplicate level ids are
+rejected at load time; a door whose target isn't in the loaded directory emits a
+warning and restarts the level at runtime (so single-level previews work).
 
 Path blocks are declared with one `block:` header line each, listing ordered
 `x,y` control points and an optional trailing `loop`, e.g.

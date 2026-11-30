@@ -5,7 +5,6 @@ pub const SCREEN_WIDTH: u32 = 800;
 pub const SCREEN_HEIGHT: u32 = 600;
 
 pub mod engine;
-pub mod font;
 pub mod geometry;
 pub mod input;
 pub mod level;

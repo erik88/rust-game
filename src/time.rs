@@ -33,13 +33,18 @@ impl RealTime {
     }
 }
 
+/// Cap on a single frame's delta time (50ms = 20 Hz floor). Without a ceiling,
+/// dragging the window or an OS stall produces a huge dt that lets the player
+/// or moving platforms tunnel straight through 1-tile walls and floors.
+const MAX_DELTA_TIME: f32 = 0.05;
+
 impl TimeProvider for RealTime {
     fn delta_time(&mut self) -> f32 {
         let now = Instant::now();
         self.frame_start = now;
         let delta = now.duration_since(self.last_frame).as_secs_f32();
         self.last_frame = now;
-        delta
+        delta.min(MAX_DELTA_TIME)
     }
 
     fn wait_for_next_frame(&mut self) {

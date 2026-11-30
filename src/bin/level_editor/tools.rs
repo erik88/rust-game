@@ -2,11 +2,10 @@
 //! one mutates the level. Painting exit doors keeps the level's `exit:`
 //! routing reconciled so the file always stays loadable.
 
-use rustgamex::level::{self, DecoLayer, Decoration, LevelData};
-use rustgamex::player::{PLAYER_HEIGHT, PLAYER_WIDTH};
-use rustgamex::tiles::{self, TILE_SIZE, TilePos};
+use rustgame::level::{self, DecoLayer, Decoration, LevelData};
+use rustgame::tiles::{self, TILE_SIZE, TilePos};
 
-use crate::layout::{HUD_TOP, TILE_AREA_TOP, cursor_tile};
+use crate::layout::cursor_tile;
 
 /// A tool the user can paint with.
 #[derive(Clone, Copy, PartialEq)]
@@ -46,19 +45,9 @@ pub fn apply_tool(
     camera_x: f32,
     camera_y: f32,
 ) -> bool {
-    if !(TILE_AREA_TOP..HUD_TOP).contains(&screen_y) {
+    let Some((tx, ty)) = cursor_tile(level, screen_x, screen_y, camera_x, camera_y) else {
         return false;
-    }
-    let world_x = screen_x as f32 + camera_x;
-    let world_y = (screen_y - TILE_AREA_TOP) as f32 + camera_y;
-    if world_x < 0.0 || world_y < 0.0 {
-        return false;
-    }
-    let tx = (world_x / TILE_SIZE) as usize;
-    let ty = (world_y / TILE_SIZE) as usize;
-    if ty >= level.tiles.len() || tx >= level.tiles[ty].len() {
-        return false;
-    }
+    };
 
     match tool {
         Tool::Erase => {
@@ -74,11 +63,11 @@ pub fn apply_tool(
             level.tiles[ty][tx] = n;
         }
         Tool::Spawn => {
+            if level.spawn_tile() == (tx, ty) && level.tiles[ty][tx] == tiles::EMPTY {
+                return false;
+            }
             level.tiles[ty][tx] = tiles::EMPTY;
-            level.spawn = (
-                tx as f32 * TILE_SIZE + (TILE_SIZE - PLAYER_WIDTH as f32) / 2.0,
-                ty as f32 * TILE_SIZE + TILE_SIZE - PLAYER_HEIGHT as f32,
-            );
+            level.spawn = LevelData::spawn_pixels((tx, ty));
         }
     }
     // Every door tile (normal or secret) must have exactly one `exit:` entry and
