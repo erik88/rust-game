@@ -1,5 +1,5 @@
 //! Tile types and their semantics. **This module is the canonical
-//! documentation for what each tile id means** — CLAUDE.md and the level
+//! documentation for what each tile id means** — AGENTS.md and the level
 //! format docs in [`crate::level`] point here rather than repeating it.
 //!
 //! # The sprite sheet (tilemap.png)
