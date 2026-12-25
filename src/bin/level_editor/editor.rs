@@ -15,7 +15,7 @@ use rustgame::tiles::{self, TILE_SIZE, TilePos};
 
 use crate::layout::PAN_SPEED;
 use crate::layout::{
-    BLOCK_BTN, DECO_BTN, EXIT_BTN, HUD_TOP, LEVELS_BTN, MAX_OVERLAY_ROWS, NORMAL_BTN,
+    BLOCK_BTN, CAM_LOCK_BTN, DECO_BTN, EXIT_BTN, HUD_TOP, LEVELS_BTN, MAX_OVERLAY_ROWS, NORMAL_BTN,
     PATH_LOOP_BTN, PATH_NEW_BTN, PLAY_BTN, RESIZE_BOT_BTN, RESIZE_LEFT_BTN, RESIZE_RIGHT_BTN,
     RESIZE_TOP_BTN, SELECT_BTN, TILE_AREA_TOP, TOP_BAR_HEIGHT, VIEW_WIDTH, cursor_tile,
     cursor_tile_i, exit_dest_btn, in_deco_picker, in_overlay, overlay_row_at, palette_slot_at,
@@ -141,6 +141,8 @@ pub enum UICommand {
     EraseSelection,
     /// Toggle the grid overlay.
     ToggleGrid,
+    /// Toggle keeping the in-game camera Y-locked to the bottom of the level.
+    ToggleCameraLockBottom,
     /// Open the full-list level browser overlay (click a row to jump).
     OpenLevels,
     /// Close any open overlay.
@@ -367,6 +369,15 @@ impl Editor {
                 }
             }
             UICommand::ToggleGrid => self.show_grid = !self.show_grid,
+            UICommand::ToggleCameraLockBottom => {
+                let level = &mut self.docs[self.current].level;
+                level.camera_lock_bottom = !level.camera_lock_bottom;
+                println!(
+                    "Camera bottom Y-lock: {}",
+                    if level.camera_lock_bottom { "ON" } else { "OFF" }
+                );
+                self.mark_changed();
+            }
             UICommand::OpenLevels => {
                 self.open_overlay(Overlay::Jump);
             }
@@ -983,6 +994,7 @@ pub fn key_command(key: Keycode, ctrl: bool, shift: bool, mode: Mode) -> Option<
         Keycode::Period | Keycode::PageDown => UICommand::NextLevel,
         Keycode::Home => UICommand::Home,
         Keycode::G => UICommand::ToggleGrid,
+        Keycode::C if !ctrl => UICommand::ToggleCameraLockBottom,
         Keycode::F1 => UICommand::SetMode(Mode::Normal),
         Keycode::F2 => UICommand::SetMode(Mode::Path),
         Keycode::F3 => UICommand::CycleDecoMode,
@@ -1017,6 +1029,8 @@ pub fn topbar_command(btn: MouseButton, x: i32, y: i32) -> Option<UICommand> {
             return Some(UICommand::SetMode(Mode::Exit));
         } else if SELECT_BTN.contains(x, y) {
             return Some(UICommand::SetMode(Mode::Select));
+        } else if CAM_LOCK_BTN.contains(x, y) {
+            return Some(UICommand::ToggleCameraLockBottom);
         } else if PLAY_BTN.contains(x, y) {
             return Some(UICommand::Play);
         }
@@ -1232,5 +1246,29 @@ mod tests {
         });
         assert_eq!(ed.selection, None);
         assert_eq!(ed.selected_door, None);
+    }
+
+    #[test]
+    fn camera_lock_toggle_updates_level_and_marks_modified() {
+        let mut ed = test_editor();
+        assert!(!ed.docs[0].level.camera_lock_bottom);
+        assert!(!ed.docs[0].modified);
+
+        let (cx, cy) = CAM_LOCK_BTN.center();
+        assert_eq!(
+            topbar_command(MouseButton::Left, cx, cy),
+            Some(UICommand::ToggleCameraLockBottom)
+        );
+        assert_eq!(
+            key_command(Keycode::C, false, false, Mode::Normal),
+            Some(UICommand::ToggleCameraLockBottom)
+        );
+
+        ed.execute(UICommand::ToggleCameraLockBottom);
+        assert!(ed.docs[0].level.camera_lock_bottom);
+        assert!(ed.docs[0].modified);
+
+        ed.execute(UICommand::ToggleCameraLockBottom);
+        assert!(!ed.docs[0].level.camera_lock_bottom);
     }
 }

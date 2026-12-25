@@ -105,6 +105,8 @@ pub const EXIT_BTN: ButtonRect =
     ButtonRect::new(MODE_BTN_X0 + 3 * MODE_BTN_STEP, BTN_Y, MODE_BTN_W, BTN_H);
 pub const SELECT_BTN: ButtonRect =
     ButtonRect::new(MODE_BTN_X0 + 4 * MODE_BTN_STEP, BTN_Y, MODE_BTN_W, BTN_H);
+// Camera bottom Y-lock toggle button
+pub const CAM_LOCK_BTN: ButtonRect = ButtonRect::new(420, BTN_Y, 60, BTN_H);
 // Resize buttons: left-click = grow, right-click = shrink
 pub const RESIZE_TOP_BTN: ButtonRect = ButtonRect::new(580, BTN_Y, 36, BTN_H);
 pub const RESIZE_BOT_BTN: ButtonRect = ButtonRect::new(620, BTN_Y, 36, BTN_H);

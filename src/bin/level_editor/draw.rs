@@ -14,12 +14,12 @@ use rustgame::tiles::{self, TILE_SIZE, TilePos};
 
 use crate::editor::{Document, Mode, Overlay};
 use crate::layout::{
-    BLOCK_BTN, BTN_H, BTN_Y, ButtonRect, DECO_BTN, EXIT_BTN, HUD_HEIGHT, HUD_MARGIN_X, HUD_TOP,
-    LEVELS_BTN, MAX_OVERLAY_ROWS, NORMAL_BTN, OVERLAY_PAD, OVERLAY_ROW_H, OVERLAY_TITLE_H,
-    PATH_LOOP_BTN, PATH_NEW_BTN, PICKER_CELL, PICKER_H, PICKER_ROWS, PICKER_W, PICKER_X, PICKER_Y,
-    PLAY_BTN, RESIZE_BOT_BTN, RESIZE_LEFT_BTN, RESIZE_RIGHT_BTN, RESIZE_TOP_BTN, SELECT_BTN, SLOT,
-    SLOT_PAD, TILE_AREA_TOP, TOP_BAR_HEIGHT, VIEW_HEIGHT, VIEW_WIDTH, cursor_tile_i,
-    exit_dest_btn, in_deco_picker, overlay_rect, overlay_visible_rows,
+    BLOCK_BTN, BTN_H, BTN_Y, ButtonRect, CAM_LOCK_BTN, DECO_BTN, EXIT_BTN, HUD_HEIGHT,
+    HUD_MARGIN_X, HUD_TOP, LEVELS_BTN, MAX_OVERLAY_ROWS, NORMAL_BTN, OVERLAY_PAD, OVERLAY_ROW_H,
+    OVERLAY_TITLE_H, PATH_LOOP_BTN, PATH_NEW_BTN, PICKER_CELL, PICKER_H, PICKER_ROWS, PICKER_W,
+    PICKER_X, PICKER_Y, PLAY_BTN, PLAY_HEIGHT, RESIZE_BOT_BTN, RESIZE_LEFT_BTN, RESIZE_RIGHT_BTN,
+    RESIZE_TOP_BTN, SELECT_BTN, SLOT, SLOT_PAD, TILE_AREA_TOP, TOP_BAR_HEIGHT, VIEW_HEIGHT,
+    VIEW_WIDTH, cursor_tile_i, exit_dest_btn, in_deco_picker, overlay_rect, overlay_visible_rows,
 };
 use crate::select::{SelectDrag, Selection, clamp_move_target};
 use crate::tools::Tool;
@@ -71,6 +71,59 @@ pub fn draw_grid(canvas: &mut WindowCanvas, tilemap: &TileMap, camera_x: i32, ca
             let _ = canvas.draw_line((x0, y), (x1, y));
         }
     }
+}
+
+/// When `camera_lock_bottom` is enabled and the level is taller than one screen,
+/// draw a dashed horizontal guide at the top edge of the locked bottom viewport
+/// so the designer can see what stays hidden above it until the player climbs out.
+pub fn draw_camera_lock_line(
+    canvas: &mut WindowCanvas,
+    level: &LevelData,
+    camera_x: i32,
+    camera_y: i32,
+) {
+    if !level.camera_lock_bottom {
+        return;
+    }
+    let size = TILE_SIZE as i32;
+    let level_w = level.width() as i32 * size;
+    let level_h = level.height() as i32 * size;
+    let lock_y = level_h - PLAY_HEIGHT as i32;
+    if lock_y <= 0 {
+        return;
+    }
+
+    with_play_area_clip(canvas, |canvas| {
+        let sy = lock_y - camera_y;
+        let x0 = (-camera_x).max(0);
+        let x1 = (level_w - camera_x).min(VIEW_WIDTH as i32);
+        if x1 <= x0 {
+            return;
+        }
+        canvas.set_draw_color(Color::RGBA(255, 220, 80, 220));
+        let mut x = x0;
+        let dash = 10;
+        let gap = 6;
+        while x < x1 {
+            let end = (x + dash).min(x1);
+            let _ = canvas.draw_line((x, sy), (end, sy));
+            let _ = canvas.draw_line((x, sy + 1), (end, sy + 1));
+            x += dash + gap;
+        }
+
+        let label = "CAM Y-LOCK";
+        let w = font::text_width(label, 1);
+        let lx = x0 + 6;
+        let ly = sy + 4;
+        canvas.set_draw_color(Color::RGBA(0, 0, 0, 170));
+        let _ = canvas.fill_rect(Rect::new(
+            lx - 3,
+            ly - 1,
+            (w + 6) as u32,
+            (font::line_height(1) + 2) as u32,
+        ));
+        font::draw_text(canvas, lx, ly, label, Color::RGB(255, 235, 90), 1);
+    });
 }
 
 pub fn draw_hover(
@@ -845,6 +898,21 @@ pub fn draw_top_bar(
     draw_text_button(canvas, EXIT_BTN, "EXIT", mode == Mode::Exit);
     // Region select / move mode button.
     draw_text_button(canvas, SELECT_BTN, "SEL", mode == Mode::Select);
+
+    // --- Separator before camera-lock toggle ---
+    canvas.set_draw_color(Color::RGB(80, 80, 100));
+    let _ = canvas.draw_line(
+        (CAM_LOCK_BTN.x - 10, BTN_Y + 4),
+        (CAM_LOCK_BTN.x - 10, BTN_Y + BTN_H as i32 - 4),
+    );
+
+    // --- Camera bottom Y-lock toggle ---
+    draw_text_button(
+        canvas,
+        CAM_LOCK_BTN,
+        "Y-LOCK",
+        docs[current].level.camera_lock_bottom,
+    );
 
     // --- Separator before resize ---
     canvas.set_draw_color(Color::RGB(80, 80, 100));

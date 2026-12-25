@@ -51,9 +51,9 @@ use rustgame::tiles;
 use rustgame::time::{RealTime, TimeProvider};
 
 use draw::{
-    draw_deco_picker, draw_decorations, draw_exit_menu, draw_exits, draw_grid, draw_hover,
-    draw_hud, draw_level_overlay, draw_path_menu, draw_paths, draw_quit_confirm_banner,
-    draw_selection, draw_top_bar,
+    draw_camera_lock_line, draw_deco_picker, draw_decorations, draw_exit_menu, draw_exits,
+    draw_grid, draw_hover, draw_hud, draw_level_overlay, draw_path_menu, draw_paths,
+    draw_quit_confirm_banner, draw_selection, draw_top_bar,
 };
 use editor::{Document, Editor, Mode, UICommand, key_command};
 use layout::{TILE_AREA_TOP, VIEW_HEIGHT, VIEW_WIDTH};
@@ -249,6 +249,12 @@ fn main() -> Result<(), String> {
         if editor.show_grid {
             draw_grid(&mut canvas, &editor.tilemap, camera_xi, render_cam_y);
         }
+        draw_camera_lock_line(
+            &mut canvas,
+            &editor.docs[editor.current].level,
+            camera_xi,
+            render_cam_y,
+        );
         draw_paths(
             &mut canvas,
             &editor.docs[editor.current].level,
@@ -359,6 +365,7 @@ fn print_controls() {
     println!("  Arrows / WASD: pan camera              Home        : scroll to start");
     println!("  Ctrl+Arrow  : grow canvas at that edge Ctrl+Shift+Arrow: shrink that edge");
     println!("  G           : toggle grid              Ctrl+S      : save level");
+    println!("  C / Y-LOCK  : toggle camera bottom Y-lock (hides area above bottom screen until entered)");
     println!(
         "  Modes (toolbar/keys): F1 Normal tiles | F2 path blocks | F3 decorations | F4 exit doors | F5 select"
     );

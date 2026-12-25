@@ -48,6 +48,11 @@
 //! of all of them so it can hide the player, coins and platforms passing behind
 //! it.
 //!
+//! A `camera: lock-bottom` header keeps the game camera Y-locked to the bottom
+//! of the level (hiding any secret area above the bottom viewport) until the
+//! player moves above that bottom area, easing smoothly between locked and
+//! normal tracking.
+//!
 //! Grid characters, mapped to the tile ids documented canonically in
 //! [`crate::tiles`]:
 //!
@@ -138,6 +143,9 @@ pub struct LevelData {
     pub decorations: Vec<Decoration>,
     /// Where each exit door leads, one per door tile (`E` or `S`), set by `exit:` header lines.
     pub exits: Vec<ExitDoor>,
+    /// When `true` (`camera: lock-bottom`), keep the camera Y-locked at the
+    /// bottom of the level until the player leaves that bottom viewport area.
+    pub camera_lock_bottom: bool,
 }
 
 impl LevelData {
@@ -147,6 +155,7 @@ impl LevelData {
         let mut path_blocks: Vec<PathBlock> = Vec::new();
         let mut decorations: Vec<Decoration> = Vec::new();
         let mut exits: Vec<ExitDoor> = Vec::new();
+        let mut camera_lock_bottom = false;
         let mut grid_lines: Vec<&str> = Vec::new();
         let mut in_grid = false;
 
@@ -174,6 +183,10 @@ impl LevelData {
                         "fgdeco" => {
                             decorations.push(parse_decoration(value.trim(), DecoLayer::Foreground)?)
                         }
+                        "camera" => match value.trim() {
+                            "lock-bottom" => camera_lock_bottom = true,
+                            other => return Err(format!("unknown camera mode '{}'", other)),
+                        },
                         other => return Err(format!("unknown header key '{}'", other)),
                     }
                     continue;
@@ -247,6 +260,7 @@ impl LevelData {
             path_blocks,
             decorations,
             exits,
+            camera_lock_bottom,
         })
     }
 
@@ -269,6 +283,10 @@ impl LevelData {
             out.push_str("name: ");
             out.push_str(&self.name);
             out.push('\n');
+            has_header = true;
+        }
+        if self.camera_lock_bottom {
+            out.push_str("camera: lock-bottom\n");
             has_header = true;
         }
         for exit in &self.exits {
@@ -1142,5 +1160,22 @@ mod tests {
         let err = load_dir_entries(dir.to_str().unwrap()).unwrap_err();
         let _ = std::fs::remove_dir_all(&dir);
         assert!(err.contains("duplicate level id 'shared'"), "got: {err}");
+    }
+
+    #[test]
+    fn parses_and_round_trips_camera_lock_bottom() {
+        let level = LevelData::parse("camera: lock-bottom\n\nP.\n11").unwrap();
+        assert!(level.camera_lock_bottom);
+        let text = level.to_text();
+        assert!(text.contains("camera: lock-bottom\n"));
+        let reparsed = LevelData::parse(&text).unwrap();
+        assert!(reparsed.camera_lock_bottom);
+
+        let default_level = LevelData::parse("P.\n11").unwrap();
+        assert!(!default_level.camera_lock_bottom);
+        assert!(!default_level.to_text().contains("camera:"));
+
+        let err = LevelData::parse("camera: bogus\n\nP.\n11").unwrap_err();
+        assert!(err.contains("unknown camera mode"), "got: {err}");
     }
 }

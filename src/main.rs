@@ -8,7 +8,6 @@ use rustgame::engine::{GameEngine, OnDeath};
 use rustgame::input::{InputSource, InputState, SdlInput};
 use rustgame::level;
 use rustgame::texture::load_png_texture;
-use rustgame::tiles::TILE_SIZE;
 use rustgame::time::{FIXED_DT, FixedTimestep, RealTime, TimeProvider};
 use rustgame::{SCREEN_HEIGHT, SCREEN_WIDTH};
 
@@ -157,16 +156,10 @@ fn main() -> Result<(), String> {
             titled_level = engine.current_level();
         }
 
-        // Camera follows player, centered, clamped to level bounds
+        // Camera follows player (or stays bottom-locked when configured)
+        let (camera_x, camera_y) = engine.camera_position();
         let player = engine.player();
         let tilemap = engine.tilemap();
-        let (screen_w, screen_h) = (SCREEN_WIDTH as i32, SCREEN_HEIGHT as i32);
-        let level_width = tilemap.width as i32 * TILE_SIZE as i32;
-        let level_height = tilemap.height as i32 * TILE_SIZE as i32;
-        let max_camera_x = (level_width - screen_w).max(0);
-        let max_camera_y = (level_height - screen_h).max(0);
-        let camera_x = (player.x as i32 - screen_w / 2).max(0).min(max_camera_x);
-        let camera_y = (player.y as i32 - screen_h / 2).max(0).min(max_camera_y);
 
         // Clear the canvas with sky blue background
         canvas.set_draw_color(sdl2::pixels::Color::RGB(135, 206, 235));

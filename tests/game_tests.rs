@@ -27,7 +27,6 @@ use rustgame::engine::{GameEngine, OnDeath};
 use rustgame::input::{InputSource, InputState, QueuedInput};
 use rustgame::player::Player;
 use rustgame::tilemap::TileMap;
-use rustgame::tiles::TILE_SIZE;
 use rustgame::time::TimeProvider;
 use rustgame::{SCREEN_HEIGHT, SCREEN_WIDTH};
 use std::env;
@@ -133,15 +132,9 @@ impl TestRunner {
             &self.tilemap_texture,
         ) {
             // Camera follows player, matching main.rs
+            let (camera_x, camera_y) = self.engine.camera_position();
             let player = self.engine.player();
             let tilemap = self.engine.tilemap();
-            let (screen_w, screen_h) = (SCREEN_WIDTH as i32, SCREEN_HEIGHT as i32);
-            let level_width = tilemap.width as i32 * TILE_SIZE as i32;
-            let level_height = tilemap.height as i32 * TILE_SIZE as i32;
-            let max_camera_x = (level_width - screen_w).max(0);
-            let max_camera_y = (level_height - screen_h).max(0);
-            let camera_x = (player.x as i32 - screen_w / 2).max(0).min(max_camera_x);
-            let camera_y = (player.y as i32 - screen_h / 2).max(0).min(max_camera_y);
 
             // Clear the canvas with sky blue background
             canvas.set_draw_color(sdl2::pixels::Color::RGB(135, 206, 235));
@@ -1377,6 +1370,7 @@ mod tests {
             }],
             decorations: Vec::new(),
             exits: Vec::new(),
+            camera_lock_bottom: false,
         };
 
         let mut runner = TestRunner::new_with(
@@ -1404,6 +1398,96 @@ mod tests {
             moved.y.abs() < 2.0,
             "player should not drift vertically while riding (moved {} px)",
             moved.y
+        );
+    }
+
+    #[test]
+    fn test_camera_lock_bottom_eases_out_and_back_and_snaps_on_respawn() {
+        use rustgame::engine::OnDeath;
+        use rustgame::level::LevelData;
+
+        // 18-tile-tall level (720 px) vs 600 px screen => max_camera_y = 120.
+        // Player spawns at row 6 (y = 242), which is inside the bottom area (>= 120)
+        // but would normally pull the camera to y = 0 without the bottom lock.
+        let mut rows = vec!["..........".to_string(); 18];
+        rows[2].replace_range(0..4, "1111");
+        rows[6].replace_range(1..2, "P");
+        rows[7].replace_range(0..4, "1111");
+        rows[17] = "1111111111".to_string();
+        let text = format!("camera: lock-bottom\n\n{}\n", rows.join("\n"));
+        let level = LevelData::parse(&text).unwrap();
+
+        let mut engine = GameEngine::from_levels(vec![level], OnDeath::Respawn).unwrap();
+        // Starts snapped to the bottom of the level (120).
+        assert_eq!(engine.camera_position().1, 120);
+
+        let idle = InputState::default();
+        let dt = 1.0 / 60.0;
+        for _ in 0..10 {
+            engine.step(&idle, dt);
+        }
+        assert_eq!(
+            engine.camera_position().1,
+            120,
+            "camera should stay bottom-locked while player remains in bottom area"
+        );
+
+        // Move the player onto the upper platform (row 1, y = 42 < 120).
+        engine.player_mut().y = 42.0;
+        engine.step(&idle, dt);
+        let after_one_step = engine.camera_position().1;
+        assert!(
+            after_one_step < 120 && after_one_step > 0,
+            "camera should ease smoothly upward rather than snapping (got {})",
+            after_one_step
+        );
+
+        // Stay on the upper platform so the camera finishes easing to 0.
+        for _ in 0..60 {
+            engine.step(&idle, dt);
+        }
+        assert_eq!(
+            engine.camera_position().1,
+            0,
+            "camera should settle at normal target (0) while player is above bottom area"
+        );
+
+        // Return the player to the lower platform (row 6, y = 242 >= 120): camera eases back to 120.
+        engine.player_mut().y = 242.0;
+        engine.step(&idle, dt);
+        let returning = engine.camera_position().1;
+        assert!(
+            returning > 0 && returning < 120,
+            "camera should ease smoothly back down when re-entering bottom area (got {})",
+            returning
+        );
+        for _ in 0..60 {
+            engine.step(&idle, dt);
+        }
+        assert_eq!(
+            engine.camera_position().1,
+            120,
+            "camera should re-lock at bottom (120)"
+        );
+
+        // Move camera back up, then kill player and verify respawn snaps camera to 120.
+        engine.player_mut().y = 42.0;
+        for _ in 0..60 {
+            engine.step(&idle, dt);
+        }
+        assert_eq!(engine.camera_position().1, 0);
+        engine.player_mut().kill();
+        for _ in 0..120 {
+            engine.step(&idle, dt);
+            if !engine.player().is_dead() {
+                break;
+            }
+        }
+        assert!(!engine.player().is_dead(), "player should have respawned");
+        assert_eq!(
+            engine.camera_position().1,
+            120,
+            "respawn should immediately snap camera back to bottom"
         );
     }
 }

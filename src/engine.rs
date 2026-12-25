@@ -4,6 +4,7 @@ use crate::level::LevelData;
 use crate::player::Player;
 use crate::tilemap::TileMap;
 use crate::tiles::{self, TILE_SIZE, TilePos};
+use crate::{SCREEN_HEIGHT, SCREEN_WIDTH};
 use std::collections::HashMap;
 
 pub enum OnDeath {
@@ -16,6 +17,12 @@ pub enum OnDeath {
 // feet and the ground the door rests on; anything more (poking into the door
 // from below) is rejected.
 const EXIT_FEET_TOLERANCE: f32 = 4.0;
+
+// Exponential smoothing rate (per second) for vertical camera transitions when
+// `camera_lock_bottom` is enabled, and the threshold below which it snaps to
+// the exact target.
+const CAMERA_Y_SMOOTH_SPEED: f32 = 10.0;
+const CAMERA_Y_SNAP_EPSILON: f32 = 0.5;
 
 /// An open exit door the player is touching: where his bounding box should
 /// ease to (centred on the door, feet on its base) and which door it is.
@@ -40,13 +47,19 @@ pub struct GameEngine {
     /// Destination id of the door the player is currently entering, captured
     /// when the exit animation starts and consumed when it finishes.
     pending_dest: Option<String>,
+    /// Whether the current level keeps the camera Y-locked to the bottom of the
+    /// level until the player moves above that bottom viewport area.
+    camera_lock_bottom: bool,
+    /// Current vertical camera position in pixels (smoothed when
+    /// `camera_lock_bottom` is enabled).
+    camera_y: f32,
 }
 
 impl GameEngine {
     /// Create a game engine with a single, externally constructed level.
     /// Completing this level restarts it.
     pub fn new_with(player: Player, tilemap: TileMap, on_death: OnDeath) -> Self {
-        Self {
+        let mut engine = Self {
             player,
             tilemap,
             on_death,
@@ -55,7 +68,11 @@ impl GameEngine {
             level_index: HashMap::new(),
             current_level: 0,
             pending_dest: None,
-        }
+            camera_lock_bottom: false,
+            camera_y: 0.0,
+        };
+        engine.snap_camera_y();
+        engine
     }
 
     /// Create a game engine over a set of levels. Progression is driven entirely
@@ -77,6 +94,8 @@ impl GameEngine {
             TileMap::from_level(first),
             on_death,
         );
+        engine.camera_lock_bottom = first.camera_lock_bottom;
+        engine.snap_camera_y();
         engine.levels = levels;
         engine.level_index = engine
             .levels
@@ -106,6 +125,7 @@ impl GameEngine {
                     OnDeath::Respawn => {
                         self.player.reset();
                         self.tilemap.reset();
+                        self.snap_camera_y();
                     }
                 }
             }
@@ -131,6 +151,7 @@ impl GameEngine {
 
         // Update player
         self.player.update(input, &mut self.tilemap, delta_time);
+        self.update_camera_y(delta_time);
 
         // Pick up any coins the player is overlapping; the exit stays shut
         // until they are all gone.
@@ -240,10 +261,13 @@ impl GameEngine {
                 let level = &self.levels[index];
                 self.player = Player::new(level.spawn.0, level.spawn.1);
                 self.tilemap = TileMap::from_level(level);
+                self.camera_lock_bottom = level.camera_lock_bottom;
+                self.snap_camera_y();
             }
             None => {
                 self.player.reset();
                 self.tilemap.reset();
+                self.snap_camera_y();
             }
         }
     }
@@ -277,5 +301,62 @@ impl GameEngine {
     /// Check if player is on ground (convenience helper for tests)
     pub fn is_player_on_ground(&self) -> bool {
         self.player.on_ground
+    }
+
+    /// Maximum `(camera_x, camera_y)` offsets allowed by the current level bounds.
+    fn max_camera(&self) -> (f32, f32) {
+        let level_width = self.tilemap.width as f32 * TILE_SIZE;
+        let level_height = self.tilemap.height as f32 * TILE_SIZE;
+        (
+            (level_width - SCREEN_WIDTH as f32).max(0.0),
+            (level_height - SCREEN_HEIGHT as f32).max(0.0),
+        )
+    }
+
+    /// Desired vertical camera offset for the player's current position.
+    /// When `camera_lock_bottom` is enabled, the camera stays at `max_camera_y`
+    /// while the player is inside the bottom viewport (`player.y >= max_camera_y`),
+    /// and switches to normal centered tracking once the player moves above it.
+    fn target_camera_y(&self) -> f32 {
+        let (_, max_y) = self.max_camera();
+        if self.camera_lock_bottom && self.player.y >= max_y {
+            max_y
+        } else {
+            (self.player.y - SCREEN_HEIGHT as f32 / 2.0).clamp(0.0, max_y)
+        }
+    }
+
+    /// Immediately align `camera_y` with its target (used on level load and respawn).
+    fn snap_camera_y(&mut self) {
+        self.camera_y = self.target_camera_y();
+    }
+
+    /// Advance `camera_y` toward its target, easing smoothly when `camera_lock_bottom`
+    /// is active so locking/unlocking never causes an abrupt jump.
+    fn update_camera_y(&mut self, delta_time: f32) {
+        let target = self.target_camera_y();
+        if !self.camera_lock_bottom {
+            self.camera_y = target;
+            return;
+        }
+        let diff = target - self.camera_y;
+        if diff.abs() < CAMERA_Y_SNAP_EPSILON {
+            self.camera_y = target;
+        } else {
+            let factor = 1.0 - (-CAMERA_Y_SMOOTH_SPEED * delta_time).exp();
+            self.camera_y += diff * factor;
+        }
+    }
+
+    /// Current `(camera_x, camera_y)` in pixels, clamped to the level bounds.
+    pub fn camera_position(&self) -> (i32, i32) {
+        let (max_x, max_y) = self.max_camera();
+        let camera_x = (self.player.x as i32 - SCREEN_WIDTH as i32 / 2).clamp(0, max_x as i32);
+        let camera_y = if self.camera_lock_bottom {
+            (self.camera_y.round() as i32).clamp(0, max_y as i32)
+        } else {
+            (self.player.y as i32 - SCREEN_HEIGHT as i32 / 2).clamp(0, max_y as i32)
+        };
+        (camera_x, camera_y)
     }
 }
