@@ -5,7 +5,7 @@ use crate::player::Player;
 use crate::tilemap::{CollectibleCounts, TileMap};
 use crate::tiles::{self, TILE_SIZE, TilePos};
 use crate::{SCREEN_HEIGHT, SCREEN_WIDTH};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Recorded completion time for a single cleared level.
 #[derive(Clone, Debug, PartialEq)]
@@ -47,6 +47,8 @@ struct ExitTarget {
     pos: Vec2d,
     /// Grid position of the door tile, for looking up its destination.
     door: TilePos,
+    /// Whether this door is a secret exit ([`tiles::SECRET_EXIT`]).
+    secret: bool,
 }
 
 /// Core game engine - handles game state and logic independent of rendering
@@ -64,6 +66,8 @@ pub struct GameEngine {
     current_level: usize,
     /// Collectibles committed on each cleared level (indexed by level index).
     collected_per_level: Vec<CollectibleCounts>,
+    /// Distinct secret exit doors entered during this run: `(level_index, door_tile)`.
+    used_secret_exits: HashSet<(usize, TilePos)>,
     /// Total collectibles across all loaded levels (or the single level in
     /// single-level mode).
     total_collectibles: CollectibleCounts,
@@ -74,6 +78,8 @@ pub struct GameEngine {
     /// Destination id of the door the player is currently entering, captured
     /// when the exit animation starts and consumed when it finishes.
     pending_dest: Option<String>,
+    /// Grid position of the secret exit door currently being entered, if any.
+    pending_secret_door: Option<TilePos>,
     /// Whether the current level keeps the camera Y-locked to the bottom of the
     /// level until the player moves above that bottom viewport area.
     camera_lock_bottom: bool,
@@ -98,10 +104,12 @@ impl GameEngine {
             start_level: 0,
             current_level: 0,
             collected_per_level: vec![CollectibleCounts::default()],
+            used_secret_exits: HashSet::new(),
             total_collectibles,
             level_time: 0.0,
             level_times: Vec::new(),
             pending_dest: None,
+            pending_secret_door: None,
             camera_lock_bottom: false,
             camera_y: 0.0,
         };
@@ -127,7 +135,7 @@ impl GameEngine {
         for level in &levels {
             let counts = CollectibleCounts::from_grid(&level.tiles);
             total_collectibles.gold_coins += counts.gold_coins;
-            total_collectibles.red_coins += counts.red_coins;
+            total_collectibles.secret_exits += counts.secret_exits;
             total_collectibles.capes += counts.capes;
         }
         let mut engine = Self::new_with(
@@ -223,6 +231,7 @@ impl GameEngine {
         // A closed door (its coins still uncollected) is skipped by exit_target.
         if let Some(target) = self.exit_target() {
             self.pending_dest = self.dest_for_door(target.door);
+            self.pending_secret_door = target.secret.then_some(target.door);
             self.player.start_exit(target.pos.x, target.pos.y);
         }
     }
@@ -266,6 +275,7 @@ impl GameEngine {
                             rect.position.y + TILE_SIZE - self.player.height as f32,
                         ),
                         door: (tile.x, tile.y),
+                        secret: door_type == tiles::SECRET_EXIT,
                     });
                 }
             }
@@ -313,16 +323,16 @@ impl GameEngine {
             let level_counts = if !self.completed && i == self.current_level {
                 CollectibleCounts {
                     gold_coins: counts.gold_coins.max(active.gold_coins),
-                    red_coins: counts.red_coins.max(active.red_coins),
+                    secret_exits: 0,
                     capes: counts.capes.max(active.capes),
                 }
             } else {
                 *counts
             };
             picked.gold_coins += level_counts.gold_coins;
-            picked.red_coins += level_counts.red_coins;
             picked.capes += level_counts.capes;
         }
+        picked.secret_exits = self.used_secret_exits.len();
         let saved_time: f32 = self.level_times.iter().map(|t| t.seconds).sum();
         let total_time = if self.completed {
             saved_time
@@ -343,8 +353,10 @@ impl GameEngine {
         self.completed = false;
         self.stopped = false;
         self.pending_dest = None;
+        self.pending_secret_door = None;
         self.level_time = 0.0;
         self.level_times.clear();
+        self.used_secret_exits.clear();
         for counts in &mut self.collected_per_level {
             *counts = CollectibleCounts::default();
         }
@@ -376,8 +388,10 @@ impl GameEngine {
         let collected = self.tilemap.collected_counts();
         if let Some(slot) = self.collected_per_level.get_mut(self.current_level) {
             slot.gold_coins = slot.gold_coins.max(collected.gold_coins);
-            slot.red_coins = slot.red_coins.max(collected.red_coins);
             slot.capes = slot.capes.max(collected.capes);
+        }
+        if let Some(door) = self.pending_secret_door.take() {
+            self.used_secret_exits.insert((self.current_level, door));
         }
     }
 

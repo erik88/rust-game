@@ -181,11 +181,11 @@ struct DeathEffect {
     timer: f32,
 }
 
-/// Counts of each collectible type in a level or across a run.
+/// Counts of tracked run goals in a level or across a run.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CollectibleCounts {
     pub gold_coins: usize,
-    pub red_coins: usize,
+    pub secret_exits: usize,
     pub capes: usize,
 }
 
@@ -193,7 +193,7 @@ impl CollectibleCounts {
     pub fn from_grid(tiles: &[Vec<u32>]) -> Self {
         Self {
             gold_coins: count_tiles(tiles, tiles::COIN),
-            red_coins: count_tiles(tiles, tiles::RED_COIN),
+            secret_exits: count_tiles(tiles, tiles::SECRET_EXIT),
             capes: count_tiles(tiles, tiles::CAPE),
         }
     }
@@ -307,6 +307,7 @@ impl TileMap {
         }
 
         let initial_collectibles = CollectibleCounts::from_grid(&tiles);
+        let red_coins = count_tiles(&tiles, tiles::RED_COIN);
 
         Self {
             width,
@@ -322,7 +323,7 @@ impl TileMap {
             coin_timer: 0.0,
             exit_glow_timer: 0.0,
             gold_coins: initial_collectibles.gold_coins,
-            red_coins: initial_collectibles.red_coins,
+            red_coins,
             capes: initial_collectibles.capes,
             initial_collectibles,
             triggered_death_tiles: HashSet::new(),
@@ -391,7 +392,7 @@ impl TileMap {
         self.coin_timer = 0.0;
         self.exit_glow_timer = 0.0;
         self.gold_coins = self.initial_collectibles.gold_coins;
-        self.red_coins = self.initial_collectibles.red_coins;
+        self.red_coins = count_tiles(&self.tiles, tiles::RED_COIN);
         self.capes = self.initial_collectibles.capes;
         self.triggered_death_tiles.clear();
         self.triggered_death_blocks.clear();
@@ -700,16 +701,15 @@ impl TileMap {
     }
 
     /// Collectibles picked up so far in the current attempt of this level.
+    /// (`secret_exits` is always `0` here because secret exit usage is recorded
+    /// by `GameEngine` when a secret door is entered.)
     pub fn collected_counts(&self) -> CollectibleCounts {
         CollectibleCounts {
             gold_coins: self
                 .initial_collectibles
                 .gold_coins
                 .saturating_sub(self.gold_coins),
-            red_coins: self
-                .initial_collectibles
-                .red_coins
-                .saturating_sub(self.red_coins),
+            secret_exits: 0,
             capes: self.initial_collectibles.capes.saturating_sub(self.capes),
         }
     }

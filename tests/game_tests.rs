@@ -1560,31 +1560,32 @@ mod tests {
     }
 
     #[test]
-    fn test_run_summary_tracks_gold_red_and_capes_across_levels_and_end_exit() {
+    fn test_run_summary_tracks_gold_secret_exits_and_capes_across_levels_and_end_exit() {
         use rustgame::level::LevelData;
         use rustgame::tilemap::CollectibleCounts;
 
-        // Level 1: 1 gold coin, 1 red coin, 1 cape; player collects all three on the way to the exit.
+        // Level 1: 1 gold coin, 1 red coin, 1 cape, and a secret exit `S` to lv2.
+        // Player collects all items and exits through the secret door.
         let lv1 = LevelData::parse(
-            "id: lv1\nexit: 5,1 -> lv2\n\n.......\n.PCRKE.\n1111111",
+            "id: lv1\nexit: 5,1 -> lv2\n\n.......\n.PCRKS.\n1111111",
         )
         .unwrap();
         // Level 2: 1 gold coin and 1 cape (placed behind spawn so the player skips it),
-        // exiting to `end` to complete the run.
+        // exiting through a normal door to `end` to complete the run.
         let lv2 = LevelData::parse(
             "id: lv2\nexit: 5,1 -> end\n\n.......\nK.P.CE.\n1111111",
         )
         .unwrap();
-        // Unvisited branch level: its collectibles still count toward the loaded-levels total.
+        // Unvisited branch level: its collectibles and secret exit still count toward the total.
         let branch = LevelData::parse(
-            "id: branch\nexit: 6,1 -> end\n\n........\n.PCCRKE.\n11111111",
+            "id: branch\nexit: 6,1 -> end\n\n........\n.PCCRKS.\n11111111",
         )
         .unwrap();
 
         let mut engine = GameEngine::from_levels(vec![lv1, lv2, branch], OnDeath::Respawn).unwrap();
         let expected_total = CollectibleCounts {
             gold_coins: 4,
-            red_coins: 2,
+            secret_exits: 2,
             capes: 3,
         };
         assert_eq!(engine.run_summary().total, expected_total);
@@ -1597,7 +1598,7 @@ mod tests {
         };
         let dt = 1.0 / 60.0;
 
-        // Clear level 1 -> advances to level 2.
+        // Clear level 1 via its secret exit -> advances to level 2.
         for _ in 0..300 {
             engine.step(&walk_right, dt);
             if engine.current_level() == 1 {
@@ -1609,12 +1610,12 @@ mod tests {
             engine.run_summary().picked,
             CollectibleCounts {
                 gold_coins: 1,
-                red_coins: 1,
+                secret_exits: 1,
                 capes: 1,
             }
         );
 
-        // Clear level 2 (skipping its cape) -> reaches `end` and completes the game.
+        // Clear level 2 (normal exit, skipping its cape) -> reaches `end` and completes the game.
         for _ in 0..300 {
             engine.step(&walk_right, dt);
             if engine.is_completed() {
@@ -1626,7 +1627,7 @@ mod tests {
             engine.run_summary().picked,
             CollectibleCounts {
                 gold_coins: 2,
-                red_coins: 1,
+                secret_exits: 1,
                 capes: 1,
             }
         );
@@ -1665,7 +1666,7 @@ mod tests {
             if engine.run_summary().picked
                 == (CollectibleCounts {
                     gold_coins: 1,
-                    red_coins: 0,
+                    secret_exits: 0,
                     capes: 1,
                 })
             {

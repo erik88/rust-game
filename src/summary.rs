@@ -70,7 +70,7 @@ pub fn render_timer_hud(canvas: &mut WindowCanvas, level_seconds: f32) {
 }
 
 /// Draw the end-of-game summary card over the current frame, showing picked-up
-/// and total counts for gold coins, red coins, and capes alongside the total
+/// and total counts for gold coins, secret exits, and capes alongside the total
 /// run time and a per-level time breakdown.
 pub fn render(canvas: &mut WindowCanvas, tilemap_texture: &Texture, summary: &RunSummary) {
     canvas.set_blend_mode(BlendMode::Blend);
@@ -132,10 +132,10 @@ pub fn render(canvas: &mut WindowCanvas, tilemap_texture: &Texture, summary: &Ru
             summary.total.gold_coins,
         ),
         (
-            RowIcon::Tile(tiles::RED_COIN),
-            "RED COINS",
-            summary.picked.red_coins,
-            summary.total.red_coins,
+            RowIcon::Tile(tiles::SECRET_EXIT_OPEN),
+            "SECRET EXITS",
+            summary.picked.secret_exits,
+            summary.total.secret_exits,
         ),
         (
             RowIcon::Cape,
