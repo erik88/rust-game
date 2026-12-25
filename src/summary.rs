@@ -58,12 +58,13 @@ pub fn render_timer_hud(canvas: &mut WindowCanvas, level_seconds: f32) {
     canvas.set_draw_color(Color::RGBA(120, 140, 180, 175));
     let _ = canvas.draw_rect(plate);
 
-    font::draw_text(
+    font::draw_text_shadow(
         canvas,
         box_x + pad_x,
         box_y + pad_y,
         &text,
         Color::RGB(245, 248, 255),
+        Color::RGBA(0, 0, 0, 180),
         scale,
     );
 }
@@ -99,12 +100,13 @@ pub fn render(canvas: &mut WindowCanvas, tilemap_texture: &Texture, summary: &Ru
     let title_scale = 3;
     let title_x = px + (PANEL_W - font::text_width(title, title_scale)) / 2;
     let title_y = py + 20;
-    font::draw_text(
+    font::draw_text_shadow(
         canvas,
         title_x,
         title_y,
         title,
         Color::RGB(255, 225, 90),
+        Color::RGBA(0, 0, 0, 190),
         title_scale,
     );
 
@@ -176,7 +178,15 @@ pub fn render(canvas: &mut WindowCanvas, tilemap_texture: &Texture, summary: &Ru
         } else {
             Color::RGB(245, 245, 250)
         };
-        font::draw_text(canvas, label_x, row_y + 15, &count_text, count_color, 2);
+        font::draw_text_shadow(
+            canvas,
+            label_x,
+            row_y + 15,
+            &count_text,
+            count_color,
+            Color::RGBA(0, 0, 0, 170),
+            2,
+        );
     }
 
     // Left column: total time
@@ -193,12 +203,13 @@ pub fn render(canvas: &mut WindowCanvas, tilemap_texture: &Texture, summary: &Ru
         1,
     );
     let total_time_text = format_seconds(summary.total_time);
-    font::draw_text(
+    font::draw_text_shadow(
         canvas,
         left_x,
         time_div_y + 34,
         &total_time_text,
         Color::RGB(255, 225, 90),
+        Color::RGBA(0, 0, 0, 190),
         3,
     );
 
