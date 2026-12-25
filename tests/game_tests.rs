@@ -717,7 +717,7 @@ mod tests {
         for level in &levels {
             for door in &level.exits {
                 assert!(
-                    ids.contains(door.dest.as_str()),
+                    door.dest == rustgame::level::END_DEST || ids.contains(door.dest.as_str()),
                     "{} routes a door to missing level '{}'",
                     level.id,
                     door.dest
@@ -1556,6 +1556,141 @@ mod tests {
         assert!(
             engine.player().is_dead(),
             "falling onto a moving death block should kill the player instead of supporting them"
+        );
+    }
+
+    #[test]
+    fn test_run_summary_tracks_gold_red_and_capes_across_levels_and_end_exit() {
+        use rustgame::level::LevelData;
+        use rustgame::tilemap::CollectibleCounts;
+
+        // Level 1: 1 gold coin, 1 red coin, 1 cape; player collects all three on the way to the exit.
+        let lv1 = LevelData::parse(
+            "id: lv1\nexit: 5,1 -> lv2\n\n.......\n.PCRKE.\n1111111",
+        )
+        .unwrap();
+        // Level 2: 1 gold coin and 1 cape (placed behind spawn so the player skips it),
+        // exiting to `end` to complete the run.
+        let lv2 = LevelData::parse(
+            "id: lv2\nexit: 5,1 -> end\n\n.......\nK.P.CE.\n1111111",
+        )
+        .unwrap();
+        // Unvisited branch level: its collectibles still count toward the loaded-levels total.
+        let branch = LevelData::parse(
+            "id: branch\nexit: 6,1 -> end\n\n........\n.PCCRKE.\n11111111",
+        )
+        .unwrap();
+
+        let mut engine = GameEngine::from_levels(vec![lv1, lv2, branch], OnDeath::Respawn).unwrap();
+        let expected_total = CollectibleCounts {
+            gold_coins: 4,
+            red_coins: 2,
+            capes: 3,
+        };
+        assert_eq!(engine.run_summary().total, expected_total);
+        assert_eq!(engine.run_summary().picked, CollectibleCounts::default());
+        assert!(!engine.is_completed());
+
+        let walk_right = InputState {
+            right: true,
+            ..InputState::new()
+        };
+        let dt = 1.0 / 60.0;
+
+        // Clear level 1 -> advances to level 2.
+        for _ in 0..300 {
+            engine.step(&walk_right, dt);
+            if engine.current_level() == 1 {
+                break;
+            }
+        }
+        assert_eq!(engine.current_level(), 1, "should have advanced to lv2");
+        assert_eq!(
+            engine.run_summary().picked,
+            CollectibleCounts {
+                gold_coins: 1,
+                red_coins: 1,
+                capes: 1,
+            }
+        );
+
+        // Clear level 2 (skipping its cape) -> reaches `end` and completes the game.
+        for _ in 0..300 {
+            engine.step(&walk_right, dt);
+            if engine.is_completed() {
+                break;
+            }
+        }
+        assert!(engine.is_completed(), "exiting to 'end' should complete the game");
+        assert_eq!(
+            engine.run_summary().picked,
+            CollectibleCounts {
+                gold_coins: 2,
+                red_coins: 1,
+                capes: 1,
+            }
+        );
+        assert_eq!(engine.run_summary().total, expected_total);
+
+        // Restarting returns to the first level and resets picked counts.
+        engine.restart();
+        assert!(!engine.is_completed());
+        assert_eq!(engine.current_level(), 0);
+        assert_eq!(engine.run_summary().picked, CollectibleCounts::default());
+        assert_eq!(engine.run_summary().total, expected_total);
+    }
+
+    #[test]
+    fn test_death_respawn_resets_current_level_collectibles() {
+        use rustgame::level::LevelData;
+        use rustgame::tilemap::CollectibleCounts;
+
+        let lv = LevelData::parse(
+            "id: lv1\nexit: 6,1 -> end\n\n........\n.PCK3.E.\n11111111",
+        )
+        .unwrap();
+        let mut engine = GameEngine::from_levels(vec![lv], OnDeath::Respawn).unwrap();
+        let walk_right = InputState {
+            right: true,
+            ..InputState::new()
+        };
+        let idle = InputState::new();
+        let dt = 1.0 / 60.0;
+
+        // Walk right until the player collects the coin and cape, then hits the death tile.
+        let mut saw_pickup = false;
+        let mut died = false;
+        for _ in 0..240 {
+            engine.step(&walk_right, dt);
+            if engine.run_summary().picked
+                == (CollectibleCounts {
+                    gold_coins: 1,
+                    red_coins: 0,
+                    capes: 1,
+                })
+            {
+                saw_pickup = true;
+            }
+            if engine.player().is_dead() {
+                died = true;
+                break;
+            }
+        }
+        assert!(saw_pickup, "player should pick up both coin and cape before dying");
+        assert!(died, "player should die on the death tile");
+
+        // Wait for respawn and verify collectibles reset to 0.
+        for _ in 0..120 {
+            engine.step(&idle, dt);
+            if !engine.player().is_dead() {
+                break;
+            }
+        }
+        assert!(!engine.player().is_dead(), "player should have respawned");
+        assert_eq!(
+            engine.run_summary().picked,
+            CollectibleCounts::default(),
+            "respawning must clear collectibles from the failed attempt"
         );
     }
 }

@@ -31,7 +31,6 @@
 
 mod draw;
 mod editor;
-mod font;
 mod layout;
 mod path_edit;
 mod select;

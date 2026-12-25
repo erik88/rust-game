@@ -58,6 +58,8 @@ pub struct SdlInput {
     /// Latest left-stick Y value per controller instance id.
     stick_y: HashMap<u32, i16>,
     prev_jump: bool,
+    prev_confirm: bool,
+    confirm_pressed: bool,
     quit: bool,
 }
 
@@ -72,8 +74,16 @@ impl SdlInput {
             stick_x: HashMap::new(),
             stick_y: HashMap::new(),
             prev_jump: false,
+            prev_confirm: false,
+            confirm_pressed: false,
             quit: false,
         }
+    }
+
+    /// True on the frame Space, Enter, or gamepad A transitions from released
+    /// to pressed (used for UI prompts like the end-of-game summary screen).
+    pub fn confirm_pressed(&self) -> bool {
+        self.confirm_pressed
     }
 }
 
@@ -174,6 +184,11 @@ impl InputSource for SdlInput {
             .any(|b| b.contains(&Button::B) || b.contains(&Button::X));
 
         let jump = key_jump || pad_jump;
+        let confirm = jump
+            || self.pressed_keys.contains(&Keycode::Return)
+            || self.pressed_keys.contains(&Keycode::KpEnter);
+        self.confirm_pressed = confirm && !self.prev_confirm;
+        self.prev_confirm = confirm;
         let state = InputState {
             left: key_left || pad_left,
             right: key_right || pad_right,

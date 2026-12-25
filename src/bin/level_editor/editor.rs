@@ -267,10 +267,14 @@ impl Editor {
         }
     }
 
+    fn overlay_row_count(&self, overlay: Overlay) -> usize {
+        self.docs.len() + usize::from(overlay == Overlay::PickDest)
+    }
+
     /// Open the level list overlay, scrolling it so the current level is visible.
     pub fn open_overlay(&mut self, overlay: Overlay) {
         self.overlay = Some(overlay);
-        let max_scroll = self.docs.len().saturating_sub(MAX_OVERLAY_ROWS);
+        let max_scroll = self.overlay_row_count(overlay).saturating_sub(MAX_OVERLAY_ROWS);
         if self.current < self.overlay_scroll {
             self.overlay_scroll = self.current;
         } else if self.current >= self.overlay_scroll + MAX_OVERLAY_ROWS {
@@ -282,7 +286,10 @@ impl Editor {
 
     /// Scroll the level-browser overlay by `delta` rows (positive scrolls down).
     pub fn scroll_overlay(&mut self, delta: i32) {
-        let max_scroll = self.docs.len().saturating_sub(MAX_OVERLAY_ROWS);
+        let count = self
+            .overlay
+            .map_or(self.docs.len(), |o| self.overlay_row_count(o));
+        let max_scroll = count.saturating_sub(MAX_OVERLAY_ROWS);
         let next = (self.overlay_scroll as isize + delta as isize).clamp(0, max_scroll as isize);
         self.overlay_scroll = next as usize;
     }
@@ -777,13 +784,17 @@ impl Editor {
         let Some(overlay) = self.overlay else {
             return;
         };
-        let count = self.docs.len();
+        let count = self.overlay_row_count(overlay);
         match overlay_row_at(count, self.overlay_scroll, x, y) {
             Some(i) => {
                 match overlay {
                     Overlay::Jump => self.switch_to = Some(i),
                     Overlay::PickDest => {
-                        let dest = self.docs[i].level.id.clone();
+                        let dest = if i == self.docs.len() {
+                            rustgame::level::END_DEST.to_string()
+                        } else {
+                            self.docs[i].level.id.clone()
+                        };
                         if let Some(tile) = self.selected_door
                             && let Some(door) = self.docs[self.current]
                                 .level

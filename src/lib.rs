@@ -6,10 +6,12 @@ pub const SCREEN_HEIGHT: u32 = 600;
 
 pub mod display;
 pub mod engine;
+pub mod font;
 pub mod geometry;
 pub mod input;
 pub mod level;
 pub mod player;
+pub mod summary;
 pub mod texture;
 pub mod tilemap;
 pub mod tiles;

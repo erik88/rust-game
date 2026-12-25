@@ -7,6 +7,7 @@ use rustgame::display;
 use rustgame::engine::{GameEngine, OnDeath};
 use rustgame::input::{InputSource, InputState, SdlInput};
 use rustgame::level;
+use rustgame::summary;
 use rustgame::texture::load_png_texture;
 use rustgame::time::{FIXED_DT, FixedTimestep, RealTime, TimeProvider};
 use rustgame::{SCREEN_HEIGHT, SCREEN_WIDTH};
@@ -139,15 +140,26 @@ fn main() -> Result<(), String> {
             break 'running;
         }
 
-        // Update game engine on the fixed physics clock
-        pending_jump_pressed |= input_state.jump_pressed;
-        for _ in 0..timestep.steps_for(delta_time) {
-            let step_input = InputState {
-                jump_pressed: pending_jump_pressed,
-                ..input_state.clone()
-            };
-            engine.step(&step_input, FIXED_DT);
+        if engine.is_completed() {
+            // Drain accumulated timestep so restarting begins cleanly.
+            let _ = timestep.steps_for(delta_time);
             pending_jump_pressed = false;
+            if input.confirm_pressed() {
+                engine.restart();
+                set_window_title(&mut canvas, &engine);
+                titled_level = engine.current_level();
+            }
+        } else {
+            // Update game engine on the fixed physics clock
+            pending_jump_pressed |= input_state.jump_pressed;
+            for _ in 0..timestep.steps_for(delta_time) {
+                let step_input = InputState {
+                    jump_pressed: pending_jump_pressed,
+                    ..input_state.clone()
+                };
+                engine.step(&step_input, FIXED_DT);
+                pending_jump_pressed = false;
+            }
         }
 
         // Update the window title when the level changes
@@ -173,6 +185,12 @@ fn main() -> Result<(), String> {
 
         // Foreground decorations draw over the player, coins and platforms
         tilemap.render_foreground(&mut canvas, &tilemap_texture, camera_x, camera_y);
+
+        // End-of-game summary overlay once the final level is cleared
+        if engine.is_completed() {
+            let run_summary = engine.run_summary();
+            summary::render(&mut canvas, &tilemap_texture, &run_summary);
+        }
 
         // Present the rendered frame
         canvas.present();

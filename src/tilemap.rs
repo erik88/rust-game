@@ -181,6 +181,24 @@ struct DeathEffect {
     timer: f32,
 }
 
+/// Counts of each collectible type in a level or across a run.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CollectibleCounts {
+    pub gold_coins: usize,
+    pub red_coins: usize,
+    pub capes: usize,
+}
+
+impl CollectibleCounts {
+    pub fn from_grid(tiles: &[Vec<u32>]) -> Self {
+        Self {
+            gold_coins: count_tiles(tiles, tiles::COIN),
+            red_coins: count_tiles(tiles, tiles::RED_COIN),
+            capes: count_tiles(tiles, tiles::CAPE),
+        }
+    }
+}
+
 /// How many tiles of the given type a grid holds.
 fn count_tiles(tiles: &[Vec<u32>], tile: u32) -> usize {
     tiles.iter().flatten().filter(|&&t| t == tile).count()
@@ -227,10 +245,13 @@ pub struct TileMap {
     periodic_timer: f32,                     // Shared clock for periodic tiles (7/8)
     coin_timer: f32,                         // Shared clock for the coin shimmer animation
     exit_glow_timer: f32,                    // Shared clock for open-exit soft glow pulse
-    // Uncollected coins of each kind, cached so the per-frame door-open checks
-    // don't rescan the grid. Kept in sync by collect_coins/reset.
+    // Uncollected coins and capes, cached so per-frame door-open checks and
+    // run-summary bookkeeping don't rescan the grid. Kept in sync by
+    // collect_coins/collect_cape/reset.
     gold_coins: usize,
     red_coins: usize,
+    capes: usize,
+    initial_collectibles: CollectibleCounts,
     triggered_death_tiles: HashSet<(usize, usize)>, // Death tiles the player has hit this life
     triggered_death_blocks: HashSet<usize>,         // Moving death blocks (index in path_blocks) hit this life
     coin_effects: Vec<CoinEffect>,                  // Sparkles playing where coins were collected
@@ -285,8 +306,7 @@ impl TileMap {
             }
         }
 
-        let gold_coins = count_tiles(&tiles, tiles::COIN);
-        let red_coins = count_tiles(&tiles, tiles::RED_COIN);
+        let initial_collectibles = CollectibleCounts::from_grid(&tiles);
 
         Self {
             width,
@@ -301,8 +321,10 @@ impl TileMap {
             periodic_timer: 0.0,
             coin_timer: 0.0,
             exit_glow_timer: 0.0,
-            gold_coins,
-            red_coins,
+            gold_coins: initial_collectibles.gold_coins,
+            red_coins: initial_collectibles.red_coins,
+            capes: initial_collectibles.capes,
+            initial_collectibles,
             triggered_death_tiles: HashSet::new(),
             triggered_death_blocks: HashSet::new(),
             coin_effects: Vec::new(),
@@ -368,8 +390,9 @@ impl TileMap {
         self.periodic_timer = 0.0;
         self.coin_timer = 0.0;
         self.exit_glow_timer = 0.0;
-        self.gold_coins = count_tiles(&self.tiles, tiles::COIN);
-        self.red_coins = count_tiles(&self.tiles, tiles::RED_COIN);
+        self.gold_coins = self.initial_collectibles.gold_coins;
+        self.red_coins = self.initial_collectibles.red_coins;
+        self.capes = self.initial_collectibles.capes;
         self.triggered_death_tiles.clear();
         self.triggered_death_blocks.clear();
         self.coin_effects.clear();
@@ -665,9 +688,30 @@ impl TileMap {
             .collect();
         for &(x, y) in &hits {
             self.tiles[y][x] = tiles::EMPTY;
+            self.capes = self.capes.saturating_sub(1);
             self.cape_effects.push(CapeEffect { center, timer: 0.0 });
         }
         !hits.is_empty()
+    }
+
+    /// Collectibles present in this level before anything was picked up.
+    pub fn initial_collectibles(&self) -> CollectibleCounts {
+        self.initial_collectibles
+    }
+
+    /// Collectibles picked up so far in the current attempt of this level.
+    pub fn collected_counts(&self) -> CollectibleCounts {
+        CollectibleCounts {
+            gold_coins: self
+                .initial_collectibles
+                .gold_coins
+                .saturating_sub(self.gold_coins),
+            red_coins: self
+                .initial_collectibles
+                .red_coins
+                .saturating_sub(self.red_coins),
+            capes: self.initial_collectibles.capes.saturating_sub(self.capes),
+        }
     }
 
     /// Remove every coin the player's bounding box overlaps - gold and red alike,

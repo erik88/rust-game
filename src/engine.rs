@@ -1,11 +1,19 @@
 use crate::geometry::vec2d::Vec2d;
 use crate::input::InputState;
-use crate::level::LevelData;
+use crate::level::{self, LevelData};
 use crate::player::Player;
-use crate::tilemap::TileMap;
+use crate::tilemap::{CollectibleCounts, TileMap};
 use crate::tiles::{self, TILE_SIZE, TilePos};
 use crate::{SCREEN_HEIGHT, SCREEN_WIDTH};
 use std::collections::HashMap;
+
+/// Summary of collectibles picked up during the run versus the total present
+/// across all loaded levels.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RunSummary {
+    pub picked: CollectibleCounts,
+    pub total: CollectibleCounts,
+}
 
 pub enum OnDeath {
     Respawn,
@@ -39,11 +47,18 @@ pub struct GameEngine {
     tilemap: TileMap,
     on_death: OnDeath,
     stopped: bool,
+    completed: bool,
     levels: Vec<LevelData>,
     /// Map from each level's `id` to its index in `levels`, so an exit door can
     /// route to its destination by name.
     level_index: HashMap<String, usize>,
+    start_level: usize,
     current_level: usize,
+    /// Collectibles committed on each cleared level (indexed by level index).
+    collected_per_level: Vec<CollectibleCounts>,
+    /// Total collectibles across all loaded levels (or the single level in
+    /// single-level mode).
+    total_collectibles: CollectibleCounts,
     /// Destination id of the door the player is currently entering, captured
     /// when the exit animation starts and consumed when it finishes.
     pending_dest: Option<String>,
@@ -59,14 +74,19 @@ impl GameEngine {
     /// Create a game engine with a single, externally constructed level.
     /// Completing this level restarts it.
     pub fn new_with(player: Player, tilemap: TileMap, on_death: OnDeath) -> Self {
+        let total_collectibles = tilemap.initial_collectibles();
         let mut engine = Self {
             player,
             tilemap,
             on_death,
             stopped: false,
+            completed: false,
             levels: Vec::new(),
             level_index: HashMap::new(),
+            start_level: 0,
             current_level: 0,
+            collected_per_level: vec![CollectibleCounts::default()],
+            total_collectibles,
             pending_dest: None,
             camera_lock_bottom: false,
             camera_y: 0.0,
@@ -89,6 +109,13 @@ impl GameEngine {
     ) -> Result<Self, String> {
         let start = start.min(levels.len().saturating_sub(1));
         let first = levels.get(start).ok_or("no levels given")?;
+        let mut total_collectibles = CollectibleCounts::default();
+        for level in &levels {
+            let counts = CollectibleCounts::from_grid(&level.tiles);
+            total_collectibles.gold_coins += counts.gold_coins;
+            total_collectibles.red_coins += counts.red_coins;
+            total_collectibles.capes += counts.capes;
+        }
         let mut engine = Self::new_with(
             Player::new(first.spawn.0, first.spawn.1),
             TileMap::from_level(first),
@@ -96,6 +123,8 @@ impl GameEngine {
         );
         engine.camera_lock_bottom = first.camera_lock_bottom;
         engine.snap_camera_y();
+        engine.collected_per_level = vec![CollectibleCounts::default(); levels.len()];
+        engine.total_collectibles = total_collectibles;
         engine.levels = levels;
         engine.level_index = engine
             .levels
@@ -103,13 +132,14 @@ impl GameEngine {
             .enumerate()
             .map(|(i, l)| (l.id.clone(), i))
             .collect();
+        engine.start_level = start;
         engine.current_level = start;
         Ok(engine)
     }
 
     /// Run one game frame with the given input and delta time
     pub fn step(&mut self, input: &InputState, delta_time: f32) {
-        if self.stopped {
+        if self.stopped || self.completed {
             return;
         }
 
@@ -247,14 +277,79 @@ impl GameEngine {
         self.stopped
     }
 
+    /// True once the player has cleared a level through an `end` exit door.
+    pub fn is_completed(&self) -> bool {
+        self.completed
+    }
+
+    /// Collectibles picked up so far (including the active level attempt) versus
+    /// the total available across all loaded levels.
+    pub fn run_summary(&self) -> RunSummary {
+        let mut picked = CollectibleCounts::default();
+        let active = self.tilemap.collected_counts();
+        for (i, counts) in self.collected_per_level.iter().enumerate() {
+            let level_counts = if !self.completed && i == self.current_level {
+                CollectibleCounts {
+                    gold_coins: counts.gold_coins.max(active.gold_coins),
+                    red_coins: counts.red_coins.max(active.red_coins),
+                    capes: counts.capes.max(active.capes),
+                }
+            } else {
+                *counts
+            };
+            picked.gold_coins += level_counts.gold_coins;
+            picked.red_coins += level_counts.red_coins;
+            picked.capes += level_counts.capes;
+        }
+        RunSummary {
+            picked,
+            total: self.total_collectibles,
+        }
+    }
+
+    /// Restart the run from the starting level, resetting all collectible
+    /// counts and clearing the completed state.
+    pub fn restart(&mut self) {
+        self.completed = false;
+        self.stopped = false;
+        self.pending_dest = None;
+        for counts in &mut self.collected_per_level {
+            *counts = CollectibleCounts::default();
+        }
+        if let Some(level) = self.levels.get(self.start_level) {
+            self.current_level = self.start_level;
+            self.player = Player::new(level.spawn.0, level.spawn.1);
+            self.tilemap = TileMap::from_level(level);
+            self.camera_lock_bottom = level.camera_lock_bottom;
+        } else {
+            self.player.reset();
+            self.tilemap.reset();
+        }
+        self.snap_camera_y();
+    }
+
+    fn commit_current_level_collectibles(&mut self) {
+        let collected = self.tilemap.collected_counts();
+        if let Some(slot) = self.collected_per_level.get_mut(self.current_level) {
+            slot.gold_coins = slot.gold_coins.max(collected.gold_coins);
+            slot.red_coins = slot.red_coins.max(collected.red_coins);
+            slot.capes = slot.capes.max(collected.capes);
+        }
+    }
+
     fn advance_level(&mut self) {
+        self.commit_current_level_collectibles();
+
+        let dest = self.pending_dest.take();
+        if dest.as_deref() == Some(level::END_DEST) {
+            self.completed = true;
+            return;
+        }
+
         // Route to the level the entered door points at. With no resolvable
         // destination (single-level mode, or a door whose target isn't in this
         // set) the level simply restarts.
-        let next = self
-            .pending_dest
-            .take()
-            .and_then(|dest| self.level_index.get(&dest).copied());
+        let next = dest.and_then(|d| self.level_index.get(&d).copied());
         match next {
             Some(index) => {
                 self.current_level = index;

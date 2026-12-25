@@ -1,6 +1,6 @@
 id: level11
 name: Deadly Patrol
-exit: 29,5 -> level01
+exit: 29,5 -> end
 block: 14,11 20,11
 deathblock: 6,11 12,11
 deathblock: 9,6 9,9

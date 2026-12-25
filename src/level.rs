@@ -20,9 +20,11 @@
 //!
 //! Every door tile - a normal `E` and a secret `S` alike - must be routed by
 //! exactly one `exit:` header line, giving the door's `x,y` tile position, `->`,
-//! and the destination level id. When loading a directory with [`load_dir`], a
-//! destination that isn't present in the loaded set emits a warning and falls
-//! back to restarting the level at runtime (so single-level previews still work).
+//! and the destination level id (or [`END_DEST`] = `"end"` to finish the game
+//! and show the end-of-game summary). When loading a directory with [`load_dir`], a
+//! destination that isn't present in the loaded set (and isn't `"end"`) emits a
+//! warning and falls back to restarting the level at runtime (so single-level
+//! previews still work).
 //! A secret `S` door differs only in gameplay: it is drawn with the secret-door
 //! sprite and opens once every *red* coin (`R`) is collected, rather than every
 //! gold coin (`C`).
@@ -72,6 +74,10 @@
 
 use crate::player::{PLAYER_HEIGHT, PLAYER_WIDTH};
 use crate::tiles::{self, TILE_SIZE, TilePos};
+
+/// Special exit destination id that finishes the game and opens the summary
+/// screen instead of loading another level.
+pub const END_DEST: &str = "end";
 
 /// A block that travels along a fixed path of control points. Defined by a
 /// `block:` (solid platform) or `deathblock:` (moving death block) header line
@@ -754,7 +760,7 @@ pub fn load_dir(dir: &str) -> Result<Vec<LevelData>, String> {
     let ids: std::collections::HashSet<&str> = entries.iter().map(|(_, l)| l.id.as_str()).collect();
     for (path, level) in &entries {
         for exit in &level.exits {
-            if !ids.contains(exit.dest.as_str()) {
+            if exit.dest != END_DEST && !ids.contains(exit.dest.as_str()) {
                 eprintln!(
                     "warning: {}: exit door at {},{} targets level '{}' not in '{}'; \
                      it will restart the level instead",

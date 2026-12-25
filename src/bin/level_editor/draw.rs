@@ -6,7 +6,7 @@ use sdl2::pixels::Color;
 use sdl2::rect::Rect;
 use sdl2::render::{Texture, WindowCanvas};
 
-use crate::font;
+use rustgame::font;
 use rustgame::level::{DecoLayer, LevelData};
 use rustgame::player::{PLAYER_HEIGHT, PLAYER_WIDTH};
 use rustgame::tilemap::TileMap;
@@ -683,7 +683,7 @@ pub fn draw_level_overlay(
     overlay: Overlay,
     scroll: usize,
 ) {
-    let count = docs.len();
+    let count = docs.len() + usize::from(overlay == Overlay::PickDest);
     let r = overlay_rect(count);
 
     canvas.set_draw_color(Color::RGBA(0, 0, 0, 150));
@@ -725,29 +725,41 @@ pub fn draw_level_overlay(
 
     let first = r.y() + OVERLAY_TITLE_H + OVERLAY_PAD;
     let visible = overlay_visible_rows(count);
-    for (row, (i, doc)) in docs.iter().enumerate().skip(scroll).take(visible).enumerate() {
+    for (row, i) in (scroll..count).take(visible).enumerate() {
         let ry = first + row as i32 * OVERLAY_ROW_H;
-        if i == current {
-            canvas.set_draw_color(Color::RGB(58, 58, 40));
-            let _ = canvas.fill_rect(Rect::new(
-                r.x() + OVERLAY_PAD,
-                ry,
-                r.width() - (2 * OVERLAY_PAD) as u32,
-                (OVERLAY_ROW_H - 2) as u32,
-            ));
+        if let Some(doc) = docs.get(i) {
+            if i == current {
+                canvas.set_draw_color(Color::RGB(58, 58, 40));
+                let _ = canvas.fill_rect(Rect::new(
+                    r.x() + OVERLAY_PAD,
+                    ry,
+                    r.width() - (2 * OVERLAY_PAD) as u32,
+                    (OVERLAY_ROW_H - 2) as u32,
+                ));
+            }
+            let name = if doc.level.name.is_empty() {
+                doc.level.id.as_str()
+            } else {
+                doc.level.name.as_str()
+            };
+            let label = format!("{:>2}  {}  [{}]", i + 1, name, doc.level.id);
+            let color = if i == current {
+                Color::RGB(255, 235, 90)
+            } else {
+                Color::RGB(222, 222, 234)
+            };
+            font::draw_text(canvas, r.x() + OVERLAY_PAD + 4, ry + 4, &label, color, 1);
+        } else {
+            let label = format!("--  End of Game  [{}]", rustgame::level::END_DEST);
+            font::draw_text(
+                canvas,
+                r.x() + OVERLAY_PAD + 4,
+                ry + 4,
+                &label,
+                Color::RGB(140, 235, 165),
+                1,
+            );
         }
-        let name = if doc.level.name.is_empty() {
-            doc.level.id.as_str()
-        } else {
-            doc.level.name.as_str()
-        };
-        let label = format!("{:>2}  {}  [{}]", i + 1, name, doc.level.id);
-        let color = if i == current {
-            Color::RGB(255, 235, 90)
-        } else {
-            Color::RGB(222, 222, 234)
-        };
-        font::draw_text(canvas, r.x() + OVERLAY_PAD + 4, ry + 4, &label, color, 1);
     }
 }
 
