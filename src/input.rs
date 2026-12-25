@@ -11,6 +11,7 @@ use std::collections::{HashMap, HashSet};
 pub struct InputState {
     pub left: bool,
     pub right: bool,
+    pub down: bool,
     pub jump: bool,
     pub jump_pressed: bool,
     /// Held run modifier: horizontal speed builds toward a higher top speed
@@ -54,6 +55,8 @@ pub struct SdlInput {
     pressed_buttons: HashMap<u32, HashSet<Button>>,
     /// Latest left-stick X value per controller instance id.
     stick_x: HashMap<u32, i16>,
+    /// Latest left-stick Y value per controller instance id.
+    stick_y: HashMap<u32, i16>,
     prev_jump: bool,
     quit: bool,
 }
@@ -67,6 +70,7 @@ impl SdlInput {
             pressed_keys: HashSet::new(),
             pressed_buttons: HashMap::new(),
             stick_x: HashMap::new(),
+            stick_y: HashMap::new(),
             prev_jump: false,
             quit: false,
         }
@@ -102,6 +106,7 @@ impl InputSource for SdlInput {
                     self.controllers.remove(&which);
                     self.pressed_buttons.remove(&which);
                     self.stick_x.remove(&which);
+                    self.stick_y.remove(&which);
                 }
                 Event::ControllerButtonDown { which, button, .. } => {
                     if button == Button::Start {
@@ -122,6 +127,14 @@ impl InputSource for SdlInput {
                 } => {
                     self.stick_x.insert(which, value);
                 }
+                Event::ControllerAxisMotion {
+                    which,
+                    axis: Axis::LeftY,
+                    value,
+                    ..
+                } => {
+                    self.stick_y.insert(which, value);
+                }
                 _ => {}
             }
         }
@@ -130,6 +143,8 @@ impl InputSource for SdlInput {
             || self.pressed_keys.contains(&Keycode::A);
         let key_right = self.pressed_keys.contains(&Keycode::Right)
             || self.pressed_keys.contains(&Keycode::D);
+        let key_down = self.pressed_keys.contains(&Keycode::Down)
+            || self.pressed_keys.contains(&Keycode::S);
         let key_jump = self.pressed_keys.contains(&Keycode::Space);
         let key_run = self.pressed_keys.contains(&Keycode::LShift)
             || self.pressed_keys.contains(&Keycode::RShift);
@@ -144,6 +159,11 @@ impl InputSource for SdlInput {
             .values()
             .any(|b| b.contains(&Button::DPadRight))
             || self.stick_x.values().any(|&v| v > AXIS_DEADZONE);
+        let pad_down = self
+            .pressed_buttons
+            .values()
+            .any(|b| b.contains(&Button::DPadDown))
+            || self.stick_y.values().any(|&v| v > AXIS_DEADZONE);
         let pad_jump = self
             .pressed_buttons
             .values()
@@ -157,6 +177,7 @@ impl InputSource for SdlInput {
         let state = InputState {
             left: key_left || pad_left,
             right: key_right || pad_right,
+            down: key_down || pad_down,
             jump,
             // Edge-detect a jump press across all sources.
             jump_pressed: jump && !self.prev_jump,

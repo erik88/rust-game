@@ -92,6 +92,7 @@ pub struct Player {
     frame_time: f32,
     gait: Gait,
     facing_right: bool,
+    crouching: bool,
 }
 
 pub const PLAYER_WIDTH: u32 = 16;
@@ -138,6 +139,10 @@ const RUN_POSE_MARGIN: f32 = 1.0;
 // only the drawn sprite grows, the collision box stays PLAYER_WIDTH.
 const FALL_SRC_X: i32 = 60;
 const FALL_FRAME_WIDTH: u32 = 20;
+// The crouching pose sits in column 5 (x=80..96) of the first row — same
+// 16x38 cell size and HEAD_CENTER_X as the normal frames, with the cape-free
+// variant in the bottom half of character.png.
+const CROUCH_SRC_X: i32 = 80;
 // How fast he must be dropping before the cape streams out. Swapping the pose
 // the instant `vel_y` turns positive makes the cape flick out at the apex of
 // every little hop; waiting for real downward speed keeps the rising pose
@@ -208,11 +213,16 @@ impl Player {
             frame_time: 0.0,
             gait: Gait::Walking,
             facing_right: true,
+            crouching: false,
         }
     }
 
     pub fn has_cape(&self) -> bool {
         self.has_cape
+    }
+
+    pub fn is_crouching(&self) -> bool {
+        self.crouching
     }
 
     pub fn equip_cape(&mut self) {
@@ -591,6 +601,7 @@ impl Player {
             self.airborne_steps = WINDOW_SPENT;
         }
 
+        self.crouching = input.down && self.on_ground && direction == 0.0;
         self.update_animation(delta_time);
     }
 
@@ -1039,6 +1050,7 @@ impl Player {
         self.frame_time = 0.0;
         self.gait = Gait::Walking;
         self.facing_right = true;
+        self.crouching = false;
         self.state = PlayerState::Alive;
     }
 
@@ -1095,6 +1107,8 @@ impl Player {
             // onto a door's base height): the wide top-right pose, cape
             // trailing behind him.
             _ if self.uses_fall_pose() => (FALL_SRC_X, 0, FALL_FRAME_WIDTH, FALL_HEAD_CENTER_X),
+            // Crouching while standing on the ground and holding down.
+            PlayerState::Alive if self.crouching => (CROUCH_SRC_X, 0, self.width, HEAD_CENTER_X),
             // Idle, or one of the two ground cycles (also used while rising,
             // and while walking towards a door during the exit sequence).
             _ => {
@@ -2033,5 +2047,45 @@ mod tests {
                 player.y
             );
         }
+    }
+
+    #[test]
+    fn crouching_only_when_standing_and_pressing_down() {
+        let (mut player, mut tilemap) = on_flat_ground();
+        assert!(!player.is_crouching());
+
+        let down = InputState {
+            down: true,
+            ..InputState::new()
+        };
+        player.update(&down, &mut tilemap, FIXED_DT);
+        assert!(player.is_crouching(), "should crouch when standing and pressing down");
+
+        // Moving horizontally while holding down cancels crouch.
+        let down_right = InputState {
+            down: true,
+            right: true,
+            ..InputState::new()
+        };
+        player.update(&down_right, &mut tilemap, FIXED_DT);
+        assert!(!player.is_crouching(), "should not crouch while moving");
+
+        // Stopping while still holding down re-enters crouch.
+        player.update(&down, &mut tilemap, FIXED_DT);
+        assert!(player.is_crouching());
+
+        // Jumping while holding down leaves crouch immediately.
+        let down_jump = InputState {
+            down: true,
+            jump: true,
+            jump_pressed: true,
+            ..InputState::new()
+        };
+        player.update(&down_jump, &mut tilemap, FIXED_DT);
+        assert!(!player.is_crouching(), "should not crouch while airborne");
+
+        // Reset clears crouch.
+        player.reset();
+        assert!(!player.is_crouching());
     }
 }
