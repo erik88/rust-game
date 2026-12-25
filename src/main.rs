@@ -186,10 +186,13 @@ fn main() -> Result<(), String> {
         // Foreground decorations draw over the player, coins and platforms
         tilemap.render_foreground(&mut canvas, &tilemap_texture, camera_x, camera_y);
 
-        // End-of-game summary overlay once the final level is cleared
+        // End-of-game summary overlay once the final level is cleared, or live
+        // per-level timer HUD during gameplay.
         if engine.is_completed() {
             let run_summary = engine.run_summary();
             summary::render(&mut canvas, &tilemap_texture, &run_summary);
+        } else {
+            summary::render_timer_hud(&mut canvas, engine.level_time());
         }
 
         // Present the rendered frame

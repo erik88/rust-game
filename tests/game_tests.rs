@@ -1693,4 +1693,91 @@ mod tests {
             "respawning must clear collectibles from the failed attempt"
         );
     }
+
+    #[test]
+    fn test_level_timer_tracks_per_level_and_total_time_across_run() {
+        use rustgame::level::LevelData;
+
+        let lv1 = LevelData::parse(
+            "id: lv1\nname: First Stage\nexit: 3,1 -> lv2\n\n.....\n.P.E.\n11111",
+        )
+        .unwrap();
+        let lv2 = LevelData::parse(
+            "id: lv2\nname: Second Stage\nexit: 3,1 -> end\n\n.....\n.P.E.\n11111",
+        )
+        .unwrap();
+
+        let mut engine = GameEngine::from_levels(vec![lv1, lv2], OnDeath::Respawn).unwrap();
+        let walk_right = InputState {
+            right: true,
+            ..InputState::new()
+        };
+        let idle = InputState::new();
+        let dt = 1.0 / 60.0;
+
+        assert_eq!(engine.level_time(), 0.0);
+
+        // Clear level 1 and check that its time was recorded and the live timer reset.
+        let mut lv1_active_steps = 0usize;
+        for _ in 0..300 {
+            let active = !engine.is_transitioning();
+            engine.step(&walk_right, dt);
+            if active {
+                lv1_active_steps += 1;
+            }
+            if engine.current_level() == 1 {
+                break;
+            }
+        }
+        assert_eq!(engine.current_level(), 1);
+        assert_eq!(engine.level_time(), 0.0, "timer should reset on entering next level");
+
+        let mid_summary = engine.run_summary();
+        assert_eq!(mid_summary.level_times.len(), 1);
+        assert_eq!(mid_summary.level_times[0].name, "First Stage");
+        let expected_lv1 = lv1_active_steps as f32 * dt;
+        assert!(
+            (mid_summary.level_times[0].seconds - expected_lv1).abs() < 1e-3,
+            "expected lv1 time ~{}, got {}",
+            expected_lv1,
+            mid_summary.level_times[0].seconds
+        );
+
+        // Idle for 0.5s in level 2 before walking to the final exit.
+        for _ in 0..30 {
+            engine.step(&idle, dt);
+        }
+        assert!((engine.level_time() - 0.5).abs() < 1e-3);
+
+        for _ in 0..300 {
+            engine.step(&walk_right, dt);
+            if engine.is_completed() {
+                break;
+            }
+        }
+        assert!(engine.is_completed());
+
+        let final_summary = engine.run_summary();
+        assert_eq!(final_summary.level_times.len(), 2);
+        assert_eq!(final_summary.level_times[0].name, "First Stage");
+        assert_eq!(final_summary.level_times[1].name, "Second Stage");
+        assert!(
+            final_summary.level_times[1].seconds >= 0.5,
+            "lv2 should include the 0.5s idle plus walking time"
+        );
+        let sum = final_summary.level_times[0].seconds + final_summary.level_times[1].seconds;
+        assert!((final_summary.total_time - sum).abs() < 1e-4);
+
+        // Stepping after completion must not advance total_time.
+        for _ in 0..60 {
+            engine.step(&idle, dt);
+        }
+        assert_eq!(engine.run_summary().total_time, final_summary.total_time);
+
+        // Restarting clears all saved times and resets the live timer.
+        engine.restart();
+        assert_eq!(engine.level_time(), 0.0);
+        assert!(engine.run_summary().level_times.is_empty());
+        assert_eq!(engine.run_summary().total_time, 0.0);
+    }
 }

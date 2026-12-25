@@ -7,12 +7,20 @@ use crate::tiles::{self, TILE_SIZE, TilePos};
 use crate::{SCREEN_HEIGHT, SCREEN_WIDTH};
 use std::collections::HashMap;
 
-/// Summary of collectibles picked up during the run versus the total present
-/// across all loaded levels.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Recorded completion time for a single cleared level.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LevelTime {
+    pub name: String,
+    pub seconds: f32,
+}
+
+/// Summary of collectibles picked up and elapsed times for the run.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct RunSummary {
     pub picked: CollectibleCounts,
     pub total: CollectibleCounts,
+    pub level_times: Vec<LevelTime>,
+    pub total_time: f32,
 }
 
 pub enum OnDeath {
@@ -59,6 +67,10 @@ pub struct GameEngine {
     /// Total collectibles across all loaded levels (or the single level in
     /// single-level mode).
     total_collectibles: CollectibleCounts,
+    /// Elapsed gameplay time (in seconds) on the current level.
+    level_time: f32,
+    /// Saved completion time for each cleared level, in play order.
+    level_times: Vec<LevelTime>,
     /// Destination id of the door the player is currently entering, captured
     /// when the exit animation starts and consumed when it finishes.
     pending_dest: Option<String>,
@@ -87,6 +99,8 @@ impl GameEngine {
             current_level: 0,
             collected_per_level: vec![CollectibleCounts::default()],
             total_collectibles,
+            level_time: 0.0,
+            level_times: Vec::new(),
             pending_dest: None,
             camera_lock_bottom: false,
             camera_y: 0.0,
@@ -171,6 +185,9 @@ impl GameEngine {
             }
             return;
         }
+
+        // Advance the current level's timer during active play.
+        self.level_time += delta_time;
 
         // Update tilemap (for disappearing tiles and moving platforms)
         self.tilemap.update(delta_time);
@@ -282,8 +299,13 @@ impl GameEngine {
         self.completed
     }
 
+    /// Elapsed gameplay time in seconds on the current level.
+    pub fn level_time(&self) -> f32 {
+        self.level_time
+    }
+
     /// Collectibles picked up so far (including the active level attempt) versus
-    /// the total available across all loaded levels.
+    /// the total available across all loaded levels, plus saved level times.
     pub fn run_summary(&self) -> RunSummary {
         let mut picked = CollectibleCounts::default();
         let active = self.tilemap.collected_counts();
@@ -301,18 +323,28 @@ impl GameEngine {
             picked.red_coins += level_counts.red_coins;
             picked.capes += level_counts.capes;
         }
+        let saved_time: f32 = self.level_times.iter().map(|t| t.seconds).sum();
+        let total_time = if self.completed {
+            saved_time
+        } else {
+            saved_time + self.level_time
+        };
         RunSummary {
             picked,
             total: self.total_collectibles,
+            level_times: self.level_times.clone(),
+            total_time,
         }
     }
 
     /// Restart the run from the starting level, resetting all collectible
-    /// counts and clearing the completed state.
+    /// counts, saved level times, and clearing the completed state.
     pub fn restart(&mut self) {
         self.completed = false;
         self.stopped = false;
         self.pending_dest = None;
+        self.level_time = 0.0;
+        self.level_times.clear();
         for counts in &mut self.collected_per_level {
             *counts = CollectibleCounts::default();
         }
@@ -328,6 +360,18 @@ impl GameEngine {
         self.snap_camera_y();
     }
 
+    fn current_level_label(&self) -> String {
+        if let Some(level) = self.levels.get(self.current_level) {
+            if !level.name.is_empty() {
+                return level.name.clone();
+            }
+            if !level.id.is_empty() {
+                return level.id.clone();
+            }
+        }
+        format!("Level {}", self.current_level + 1)
+    }
+
     fn commit_current_level_collectibles(&mut self) {
         let collected = self.tilemap.collected_counts();
         if let Some(slot) = self.collected_per_level.get_mut(self.current_level) {
@@ -339,12 +383,18 @@ impl GameEngine {
 
     fn advance_level(&mut self) {
         self.commit_current_level_collectibles();
+        self.level_times.push(LevelTime {
+            name: self.current_level_label(),
+            seconds: self.level_time,
+        });
 
         let dest = self.pending_dest.take();
         if dest.as_deref() == Some(level::END_DEST) {
             self.completed = true;
             return;
         }
+
+        self.level_time = 0.0;
 
         // Route to the level the entered door points at. With no resolvable
         // destination (single-level mode, or a door whose target isn't in this
