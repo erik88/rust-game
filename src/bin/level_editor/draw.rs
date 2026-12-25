@@ -268,6 +268,8 @@ pub fn draw_paths(
             let is_active = path_mode && active_block == Some(b);
             let line_color = if is_active {
                 Color::RGBA(255, 235, 90, alpha)
+            } else if block.deadly {
+                Color::RGBA(220, 80, 220, alpha)
             } else {
                 Color::RGBA(100, 200, 235, alpha)
             };

@@ -86,7 +86,7 @@ enum Behavior {
 pub struct MovingPlatform {
     pub x: f32,
     pub y: f32,
-    pub tile_type: u32, // tiles::MOVE_UP/RIGHT/DOWN/LEFT or tiles::PATH_BLOCK
+    pub tile_type: u32, // tiles::MOVE_UP/RIGHT/DOWN/LEFT, tiles::PATH_BLOCK, or tiles::DEATH_PATH_BLOCK
     pub vel_x: f32,
     pub vel_y: f32,
     behavior: Behavior,
@@ -186,13 +186,13 @@ fn count_tiles(tiles: &[Vec<u32>], tile: u32) -> usize {
     tiles.iter().flatten().filter(|&&t| t == tile).count()
 }
 
-/// The point on a death tile's border where its touch sparkle is centred: the
-/// intersection of the tile's square edge with the line from the tile centre to
-/// `player_center`. Falls back to the tile centre if the player sits exactly on
+/// The point on a 40x40 death block's border where its touch sparkle is centred:
+/// the intersection of the square's edge with the line from its centre to
+/// `player_center`. Falls back to the block centre if the player sits exactly on
 /// it.
-fn death_touch_point((tx, ty): (usize, usize), player_center: Vec2d) -> Vec2d {
+fn death_touch_point_from_origin(origin: Vec2d, player_center: Vec2d) -> Vec2d {
     let half = TILE_SIZE / 2.0;
-    let center = Vec2d::new(tx as f32 * TILE_SIZE + half, ty as f32 * TILE_SIZE + half);
+    let center = Vec2d::new(origin.x + half, origin.y + half);
     let dx = player_center.x - center.x;
     let dy = player_center.y - center.y;
     // Scale the direction so it just reaches the square's edge (Chebyshev norm).
@@ -202,6 +202,13 @@ fn death_touch_point((tx, ty): (usize, usize), player_center: Vec2d) -> Vec2d {
     }
     let t = half / max;
     Vec2d::new(center.x + dx * t, center.y + dy * t)
+}
+
+fn death_touch_point((tx, ty): (usize, usize), player_center: Vec2d) -> Vec2d {
+    death_touch_point_from_origin(
+        Vec2d::new(tx as f32 * TILE_SIZE, ty as f32 * TILE_SIZE),
+        player_center,
+    )
 }
 
 pub struct TileMap {
@@ -225,6 +232,7 @@ pub struct TileMap {
     gold_coins: usize,
     red_coins: usize,
     triggered_death_tiles: HashSet<(usize, usize)>, // Death tiles the player has hit this life
+    triggered_death_blocks: HashSet<usize>,         // Moving death blocks (index in path_blocks) hit this life
     coin_effects: Vec<CoinEffect>,                  // Sparkles playing where coins were collected
     cape_effects: Vec<CapeEffect>,
     death_effects: Vec<DeathEffect>, // Sparkles playing where death tiles were touched
@@ -296,6 +304,7 @@ impl TileMap {
             gold_coins,
             red_coins,
             triggered_death_tiles: HashSet::new(),
+            triggered_death_blocks: HashSet::new(),
             coin_effects: Vec::new(),
             cape_effects: Vec::new(),
             death_effects: Vec::new(),
@@ -322,7 +331,11 @@ impl TileMap {
             map.path_blocks.push(MovingPlatform {
                 x: start.x,
                 y: start.y,
-                tile_type: tiles::PATH_BLOCK,
+                tile_type: if def.deadly {
+                    tiles::DEATH_PATH_BLOCK
+                } else {
+                    tiles::PATH_BLOCK
+                },
                 vel_x: 0.0,
                 vel_y: 0.0,
                 behavior: Behavior::Path(PathState {
@@ -358,6 +371,7 @@ impl TileMap {
         self.gold_coins = count_tiles(&self.tiles, tiles::COIN);
         self.red_coins = count_tiles(&self.tiles, tiles::RED_COIN);
         self.triggered_death_tiles.clear();
+        self.triggered_death_blocks.clear();
         self.coin_effects.clear();
         self.cape_effects.clear();
         self.death_effects.clear();
@@ -373,11 +387,21 @@ impl TileMap {
         })
     }
 
-    /// Every block the player physically interacts with: the one-shot moving
-    /// platforms and the path-following blocks. They share the same struct and
-    /// the player treats them identically (ride on top, get pushed/crushed).
+    /// Every solid moving block the player physically interacts with: the
+    /// one-shot moving platforms and the non-deadly path-following blocks.
+    /// Moving death blocks are excluded here because they are non-solid and
+    /// kill on touch via [`trigger_death_tiles`](Self::trigger_death_tiles).
     pub fn platforms(&self) -> impl Iterator<Item = &MovingPlatform> {
-        self.moving_platforms.iter().chain(self.path_blocks.iter())
+        self.moving_platforms.iter().chain(
+            self.path_blocks
+                .iter()
+                .filter(|b| b.tile_type != tiles::DEATH_PATH_BLOCK),
+        )
+    }
+
+    /// All path-following blocks (both solid and deadly), in declaration order.
+    pub fn path_blocks(&self) -> &[MovingPlatform] {
+        &self.path_blocks
     }
 
     pub fn update(&mut self, delta_time: f32) {
@@ -674,9 +698,10 @@ impl TileMap {
         collected
     }
 
-    /// Mark every death tile the player's bounds overlap as "triggered" so it
-    /// renders its hit sprite until the level resets. Returns whether any death
-    /// tile was hit.
+    /// Mark every death tile or moving death block the player's bounds overlap
+    /// as "triggered" so it renders its hit sprite and spawns the touch sparkle
+    /// until the level resets. Returns whether any death tile or moving death
+    /// block was hit.
     pub fn trigger_death_tiles(&mut self, player_bounds: &Rect) -> bool {
         let mut hit = false;
         let player_center = Vec2d::new(
@@ -697,6 +722,21 @@ impl TileMap {
                 });
             }
             hit = true;
+        }
+        for (i, block) in self.path_blocks.iter().enumerate() {
+            if block.tile_type == tiles::DEATH_PATH_BLOCK && player_bounds.intersects(&block.rect())
+            {
+                if self.triggered_death_blocks.insert(i) {
+                    self.death_effects.push(DeathEffect {
+                        center: death_touch_point_from_origin(
+                            Vec2d::new(block.x, block.y),
+                            player_center,
+                        ),
+                        timer: 0.0,
+                    });
+                }
+                hit = true;
+            }
         }
         hit
     }
@@ -885,7 +925,7 @@ impl TileMap {
         // later, by `render_foreground`, after the caller has drawn the player.
         self.render_decorations(canvas, texture, camera_x, camera_y, DecoLayer::Background);
 
-        for platform in self.platforms() {
+        for platform in &self.moving_platforms {
             let dst_rect = sdl2::rect::Rect::new(
                 platform.x as i32 - camera_x,
                 platform.y as i32 - camera_y,
@@ -906,6 +946,27 @@ impl TileMap {
                     Self::platform_destroy_sprite(platform.tile_type, frame)
                 }
                 None => tiles::tile_src_xy(platform.tile_type),
+            };
+
+            let _ = canvas.copy(texture, Some(self.sprite_rect(sprite)), Some(dst_rect));
+        }
+
+        for (i, block) in self.path_blocks.iter().enumerate() {
+            let dst_rect = sdl2::rect::Rect::new(
+                block.x as i32 - camera_x,
+                block.y as i32 - camera_y,
+                TILE_SIZE as u32,
+                TILE_SIZE as u32,
+            );
+
+            // A moving death block that killed the player shows the same
+            // angry-face hit sprite as a static death tile until respawn.
+            let sprite = if block.tile_type == tiles::DEATH_PATH_BLOCK
+                && self.triggered_death_blocks.contains(&i)
+            {
+                DEATH_HIT_SPRITE
+            } else {
+                tiles::tile_src_xy(block.tile_type)
             };
 
             let _ = canvas.copy(texture, Some(self.sprite_rect(sprite)), Some(dst_rect));
@@ -1237,6 +1298,43 @@ mod tests {
         map.update(0.5);
         map.reset();
         assert_eq!(block_pos(&map), (TILE_SIZE, TILE_SIZE));
+    }
+
+    #[test]
+    fn moving_death_block_follows_path_triggers_effects_and_is_not_solid() {
+        let level = LevelData::parse("deathblock: 1,1 3,1\n\nP...\n1111").unwrap();
+        let mut map = TileMap::from_level(&level);
+
+        // Moving death blocks are not solid platforms, so platforms() omits them.
+        assert_eq!(map.platforms().count(), 0);
+        assert_eq!(map.path_blocks().len(), 1);
+        assert_eq!(map.path_blocks()[0].tile_type, tiles::DEATH_PATH_BLOCK);
+        assert_eq!(
+            (map.path_blocks()[0].x, map.path_blocks()[0].y),
+            (TILE_SIZE, TILE_SIZE)
+        );
+
+        // Advances along the same path speed as normal path blocks.
+        map.update(0.5);
+        assert!((map.path_blocks()[0].x - (TILE_SIZE + 50.0)).abs() < 0.01);
+
+        // Touching the moving death block triggers both the hit-sprite state and sparkle effect.
+        let hit_bounds = Rect::new(
+            Vec2d::new(TILE_SIZE + 55.0, TILE_SIZE + 5.0),
+            Vec2d::new(16.0, 30.0),
+        );
+        assert!(map.trigger_death_tiles(&hit_bounds));
+        assert!(map.triggered_death_blocks.contains(&0));
+        assert_eq!(map.death_effects.len(), 1);
+
+        // Reset restores position and clears triggered state and effects.
+        map.reset();
+        assert_eq!(
+            (map.path_blocks()[0].x, map.path_blocks()[0].y),
+            (TILE_SIZE, TILE_SIZE)
+        );
+        assert!(map.triggered_death_blocks.is_empty());
+        assert!(map.death_effects.is_empty());
     }
 
     #[test]

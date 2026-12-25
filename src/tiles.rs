@@ -67,6 +67,10 @@ pub const EXIT_OPEN: u32 = 19;
 /// Secret exit door, open phase. Render substitution for a [`SECRET_EXIT`] tile
 /// once all red coins are gone; never stored in the tile grid itself.
 pub const SECRET_EXIT_OPEN: u32 = 20;
+/// A path-following death block. Render-only id: declared with a `deathblock:`
+/// header, never stored in the tile grid, so this id exists purely to select
+/// its sprite (non-solid, kills on touch with the same effects as [`DEATH`]).
+pub const DEATH_PATH_BLOCK: u32 = 21;
 
 /// Number of 40px sprites per row in tilemap.png.
 pub const SHEET_COLUMNS: u32 = 6;
@@ -104,6 +108,7 @@ pub fn tile_src_xy(tile_id: u32) -> SpriteXy {
         EXIT => (0, 120),
         COIN => (40, 120),
         PATH_BLOCK => (0, 80),
+        DEATH_PATH_BLOCK => (40, 80),
         EXIT_OPEN => (0, 160),
         SECRET_EXIT => (0, 200),
         SECRET_EXIT_OPEN => (0, 240),

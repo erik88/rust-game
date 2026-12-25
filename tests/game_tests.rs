@@ -1367,6 +1367,7 @@ mod tests {
             path_blocks: vec![PathBlock {
                 points: vec![(1, 5), (8, 5)],
                 closed: false,
+                deadly: false,
             }],
             decorations: Vec::new(),
             exits: Vec::new(),
@@ -1488,6 +1489,73 @@ mod tests {
             engine.camera_position().1,
             120,
             "respawn should immediately snap camera back to bottom"
+        );
+    }
+
+    #[test]
+    fn test_moving_death_block_kills_player_on_touch() {
+        // A moving death block starts at (3, 1) and sweeps left to (1, 1) where
+        // the player is standing.
+        let level =
+            rustgame::level::LevelData::parse("deathblock: 3,1 1,1\n\n......\n.P....\n111111")
+                .unwrap();
+        let mut engine = GameEngine::from_levels(vec![level], OnDeath::Respawn).unwrap();
+        let idle = InputState::default();
+        let dt = 1.0 / 60.0;
+
+        // Player is alive initially while the death block is still 2 tiles away.
+        engine.step(&idle, dt);
+        assert!(!engine.player().is_dead());
+
+        // Step until the moving death block reaches the player (~0.8s = 48 frames).
+        let mut died = false;
+        for _ in 0..90 {
+            engine.step(&idle, dt);
+            if engine.player().is_dead() {
+                died = true;
+                break;
+            }
+        }
+        assert!(died, "moving death block should kill the player on contact");
+
+        // After the death animation completes, the player respawns and the
+        // moving death block resets to its starting tile (3, 1).
+        for _ in 0..120 {
+            engine.step(&idle, dt);
+            if !engine.player().is_dead() {
+                break;
+            }
+        }
+        assert!(!engine.player().is_dead(), "player should respawn");
+        let block = &engine.tilemap().path_blocks()[0];
+        assert!(
+            (block.x - 120.0).abs() < 2.0,
+            "moving death block should reset to its start position, got x={}",
+            block.x
+        );
+    }
+
+    #[test]
+    fn test_moving_death_block_does_not_support_player_as_platform() {
+        // Player spawns directly above a moving death block and falls onto it:
+        // it must kill on contact rather than letting the player stand on top.
+        let level = rustgame::level::LevelData::parse(
+            "deathblock: 0,2 4,2\n\n.P....\n......\n......\n111111",
+        )
+        .unwrap();
+        let mut engine = GameEngine::from_levels(vec![level], OnDeath::Stop).unwrap();
+        let idle = InputState::default();
+        let dt = 1.0 / 60.0;
+
+        for _ in 0..60 {
+            engine.step(&idle, dt);
+            if engine.player().is_dead() {
+                break;
+            }
+        }
+        assert!(
+            engine.player().is_dead(),
+            "falling onto a moving death block should kill the player instead of supporting them"
         );
     }
 }

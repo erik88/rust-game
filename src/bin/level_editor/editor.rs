@@ -21,7 +21,7 @@ use crate::layout::{
     cursor_tile_i, exit_dest_btn, in_deco_picker, in_overlay, overlay_row_at, palette_slot_at,
     picker_sprite_at,
 };
-use crate::path_edit::{self, Drag, toggle_loop};
+use crate::path_edit::{self, Drag, toggle_deadly, toggle_loop};
 use crate::select::{SelectDrag, Selection, clamp_move_target, move_selection};
 use crate::tools::{Tool, apply_tool, erase_deco, is_door, layer_name, place_deco, reconcile_exit};
 
@@ -133,6 +133,8 @@ pub enum UICommand {
     NewBlock,
     /// Toggle the active block between an open path and a closed loop.
     ToggleLoop,
+    /// Toggle the active path block between solid and moving death block.
+    ToggleDeadly,
     /// Remove the active path block.
     DeleteBlock,
     /// Cycle which path block is active.
@@ -339,6 +341,11 @@ impl Editor {
             }
             UICommand::ToggleLoop => {
                 if toggle_loop(&mut self.docs[self.current].level, self.active_block) {
+                    self.mark_changed();
+                }
+            }
+            UICommand::ToggleDeadly => {
+                if toggle_deadly(&mut self.docs[self.current].level, self.active_block) {
                     self.mark_changed();
                 }
             }
@@ -1003,6 +1010,7 @@ pub fn key_command(key: Keycode, ctrl: bool, shift: bool, mode: Mode) -> Option<
         Keycode::N if mode == Mode::Path => UICommand::NewBlock,
         Keycode::Tab if mode == Mode::Path => UICommand::CycleBlock,
         Keycode::L if mode == Mode::Path => UICommand::ToggleLoop,
+        Keycode::X if mode == Mode::Path => UICommand::ToggleDeadly,
         Keycode::Delete | Keycode::Backspace if mode == Mode::Path => UICommand::DeleteBlock,
         Keycode::Delete | Keycode::Backspace if mode == Mode::Select => UICommand::EraseSelection,
         // Tab opens the level browser everywhere except path mode (where it

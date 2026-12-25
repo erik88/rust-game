@@ -129,6 +129,7 @@ pub fn path_left_click(
         level.path_blocks.push(PathBlock {
             points: vec![tile],
             closed: false,
+            deadly: false,
         });
         *active_block = Some(level.path_blocks.len() - 1);
         *start_new = false;
@@ -285,6 +286,17 @@ pub fn toggle_loop(level: &mut LevelData, active_block: Option<usize>) -> bool {
     false
 }
 
+/// Toggle whether the active path block is a solid platform or a moving death
+/// block. Returns whether anything changed.
+pub fn toggle_deadly(level: &mut LevelData, active_block: Option<usize>) -> bool {
+    let Some(b) = active_block else {
+        return false;
+    };
+    let block = &mut level.path_blocks[b];
+    block.deadly = !block.deadly;
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,6 +342,7 @@ mod tests {
         level.path_blocks.push(PathBlock {
             points: vec![(1, 1), (4, 1), (4, 4)],
             closed: false,
+            deadly: false,
         });
         assert!(!toggle_loop(&mut level, Some(0)));
         assert!(!level.path_blocks[0].closed);
@@ -346,6 +359,7 @@ mod tests {
         level.path_blocks.push(PathBlock {
             points: vec![(1, 1), (4, 1)],
             closed: false,
+            deadly: false,
         });
         let mut active = Some(0);
 
@@ -362,6 +376,7 @@ mod tests {
         level.path_blocks.push(PathBlock {
             points: vec![(1, 1), (4, 1), (4, 4), (1, 4)],
             closed: true,
+            deadly: false,
         });
         let mut active = Some(0);
         // Deleting a corner would leave a diagonal join, so it is refused.
@@ -376,6 +391,7 @@ mod tests {
         level.path_blocks.push(PathBlock {
             points: vec![(1, 1), (5, 1)],
             closed: false,
+            deadly: false,
         });
         // A tile between the endpoints hits the edge...
         assert_eq!(segment_at_tile(&level, (3, 1)), Some((0, 0)));
@@ -390,6 +406,7 @@ mod tests {
         let mut block = PathBlock {
             points: vec![(1, 1), (4, 1), (4, 4), (1, 4)],
             closed: true,
+            deadly: false,
         };
         assert!(drag_segment(&mut block, 0, (99, 2)));
         assert_eq!(block.points, vec![(1, 2), (4, 2), (4, 4), (1, 4)]);
@@ -401,6 +418,7 @@ mod tests {
         let mut block = PathBlock {
             points: vec![(1, 1), (1, 5)],
             closed: false,
+            deadly: false,
         };
         // Vertical edge: only the column moves; both endpoints follow.
         assert!(drag_segment(&mut block, 0, (3, 99)));
@@ -414,6 +432,7 @@ mod tests {
         let mut block = PathBlock {
             points: vec![(1, 1), (4, 1), (4, 4)],
             closed: false,
+            deadly: false,
         };
         assert!(!drag_segment(&mut block, 0, (99, 4)));
         assert_eq!(block.points, vec![(1, 1), (4, 1), (4, 4)]);
@@ -425,6 +444,7 @@ mod tests {
         level.path_blocks.push(PathBlock {
             points: vec![(1, 1), (5, 1)],
             closed: false,
+            deadly: false,
         });
         let (mut active, mut drag, mut new) = (None, None, false);
         let (x, y) = click_at(3, 1); // a tile on the edge
@@ -433,5 +453,20 @@ mod tests {
         ));
         assert_eq!(active, Some(0));
         assert_eq!(drag, Some(Drag::Segment(0)));
+    }
+
+    #[test]
+    fn toggle_deadly_flips_active_path_block() {
+        let mut level = empty_level();
+        level.path_blocks.push(PathBlock {
+            points: vec![(1, 1), (4, 1)],
+            closed: false,
+            deadly: false,
+        });
+        assert!(!toggle_deadly(&mut level, None));
+        assert!(toggle_deadly(&mut level, Some(0)));
+        assert!(level.path_blocks[0].deadly);
+        assert!(toggle_deadly(&mut level, Some(0)));
+        assert!(!level.path_blocks[0].deadly);
     }
 }

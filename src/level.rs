@@ -30,8 +30,10 @@
 //! A `block:` header defines a platform that moves along a path of control
 //! points (`x,y` tile coordinates). Consecutive points must be strictly
 //! horizontal or vertical neighbours. A trailing `loop` makes the path a closed
-//! cycle; without it the block reverses direction at each end. There may be any
-//! number of `block:` lines, one per moving block.
+//! cycle; without it the block reverses direction at each end. A `deathblock:`
+//! header uses the exact same syntax to define a moving death block that kills
+//! the player on touch instead of acting as a solid platform. There may be any
+//! number of `block:` and `deathblock:` lines, one per moving block.
 //!
 //! A `deco:` header places a purely decorative sprite, e.g. `deco: 40,80 27`.
 //! The position is in *pixel* (world) coordinates - not tile coordinates - so
@@ -71,9 +73,10 @@
 use crate::player::{PLAYER_HEIGHT, PLAYER_WIDTH};
 use crate::tiles::{self, TILE_SIZE, TilePos};
 
-/// A platform that travels along a fixed path of control points. Defined by a
-/// `block:` header line rather than a grid character, because the path is an
-/// ordered sequence the flat tile grid cannot express.
+/// A block that travels along a fixed path of control points. Defined by a
+/// `block:` (solid platform) or `deathblock:` (moving death block) header line
+/// rather than a grid character, because the path is an ordered sequence the
+/// flat tile grid cannot express.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PathBlock {
     /// Control points in tile coordinates, in path order. Consecutive points
@@ -83,6 +86,9 @@ pub struct PathBlock {
     /// `true` for a closed loop; `false` for an open path the block bounces back
     /// and forth along.
     pub closed: bool,
+    /// `true` for a moving death block (`deathblock:` header) that kills on
+    /// touch instead of acting as a solid platform.
+    pub deadly: bool,
 }
 
 /// Which side of the gameplay sprites a decoration is drawn on.
@@ -176,7 +182,8 @@ impl LevelData {
                         }
                         "name" => name = value.trim().to_string(),
                         "exit" => exits.push(parse_exit(value.trim())?),
-                        "block" => path_blocks.push(parse_path_block(value.trim())?),
+                        "block" => path_blocks.push(parse_path_block(value.trim(), false)?),
+                        "deathblock" => path_blocks.push(parse_path_block(value.trim(), true)?),
                         "deco" => {
                             decorations.push(parse_decoration(value.trim(), DecoLayer::Background)?)
                         }
@@ -303,7 +310,7 @@ impl LevelData {
             if block.points.len() < 2 {
                 continue;
             }
-            out.push_str("block:");
+            out.push_str(if block.deadly { "deathblock:" } else { "block:" });
             for (x, y) in &block.points {
                 out.push_str(&format!(" {},{}", x, y));
             }
@@ -613,11 +620,11 @@ fn path_segments_valid(points: &[TilePos], closed: bool) -> bool {
     })
 }
 
-/// Parse the value of a `block:` header into a [`PathBlock`]. The value is a
-/// whitespace-separated list of `x,y` control points, optionally ending with the
-/// word `loop` to close the path. Consecutive points (and the closing wrap, when
-/// looped) must be strictly horizontal or vertical neighbours.
-fn parse_path_block(spec: &str) -> Result<PathBlock, String> {
+/// Parse the value of a `block:` or `deathblock:` header into a [`PathBlock`].
+/// The value is a whitespace-separated list of `x,y` control points, optionally
+/// ending with the word `loop` to close the path. Consecutive points (and the
+/// closing wrap, when looped) must be strictly horizontal or vertical neighbours.
+fn parse_path_block(spec: &str, deadly: bool) -> Result<PathBlock, String> {
     let mut tokens: Vec<&str> = spec.split_whitespace().collect();
     let closed = tokens.last() == Some(&"loop");
     if closed {
@@ -657,7 +664,11 @@ fn parse_path_block(spec: &str) -> Result<PathBlock, String> {
         }
     }
 
-    Ok(PathBlock { points, closed })
+    Ok(PathBlock {
+        points,
+        closed,
+        deadly,
+    })
 }
 
 /// Parse the value of a `deco:`/`fgdeco:` header into a [`Decoration`] on the
@@ -1007,16 +1018,35 @@ mod tests {
 
     #[test]
     fn parses_open_and_closed_path_blocks() {
-        let level =
-            LevelData::parse("block: 1,1 4,1 4,3 1,3 loop\nblock: 2,5 2,7\n\nP.\n11").unwrap();
-        assert_eq!(level.path_blocks.len(), 2);
+        let level = LevelData::parse(
+            "block: 1,1 4,1 4,3 1,3 loop\nblock: 2,5 2,7\ndeathblock: 0,1 3,1\ndeathblock: 1,2 2,2 2,4 1,4 loop\n\nP.\n11",
+        )
+        .unwrap();
+        assert_eq!(level.path_blocks.len(), 4);
         assert_eq!(
             level.path_blocks[0].points,
             vec![(1, 1), (4, 1), (4, 3), (1, 3)]
         );
         assert!(level.path_blocks[0].closed);
+        assert!(!level.path_blocks[0].deadly);
         assert_eq!(level.path_blocks[1].points, vec![(2, 5), (2, 7)]);
         assert!(!level.path_blocks[1].closed);
+        assert!(!level.path_blocks[1].deadly);
+        assert_eq!(level.path_blocks[2].points, vec![(0, 1), (3, 1)]);
+        assert!(!level.path_blocks[2].closed);
+        assert!(level.path_blocks[2].deadly);
+        assert_eq!(
+            level.path_blocks[3].points,
+            vec![(1, 2), (2, 2), (2, 4), (1, 4)]
+        );
+        assert!(level.path_blocks[3].closed);
+        assert!(level.path_blocks[3].deadly);
+
+        let text = level.to_text();
+        assert!(text.contains("deathblock: 0,1 3,1\n"));
+        assert!(text.contains("deathblock: 1,2 2,2 2,4 1,4 loop\n"));
+        let reparsed = LevelData::parse(&text).unwrap();
+        assert_eq!(reparsed.path_blocks, level.path_blocks);
     }
 
     #[test]
