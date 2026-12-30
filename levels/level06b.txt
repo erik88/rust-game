@@ -1,6 +1,6 @@
 id: level06b
 name: Ferrying Blocks
-exit: 12,4 -> level08
+exit: 12,4 -> level07
 
 ....................
 ....................
