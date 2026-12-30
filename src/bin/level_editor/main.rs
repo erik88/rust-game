@@ -52,7 +52,7 @@ use rustgame::time::{RealTime, TimeProvider};
 use draw::{
     draw_camera_lock_line, draw_deco_picker, draw_decorations, draw_exit_menu, draw_exits,
     draw_grid, draw_hover, draw_hud, draw_level_overlay, draw_path_menu, draw_paths,
-    draw_quit_confirm_banner, draw_selection, draw_top_bar,
+    draw_quit_confirm_banner, draw_selection, draw_title_dialog, draw_top_bar,
 };
 use editor::{Document, Editor, Mode, UICommand, key_command};
 use layout::{TILE_AREA_TOP, VIEW_HEIGHT, VIEW_WIDTH};
@@ -144,6 +144,7 @@ fn main() -> Result<(), String> {
 
     let mut editor = Editor::new(docs, palette, exit_palette);
     editor.update_title(&mut canvas);
+    let mut text_input_active = false;
 
     'running: loop {
         let delta_time = time_provider.delta_time();
@@ -152,15 +153,30 @@ fn main() -> Result<(), String> {
             match event {
                 Event::Quit { .. } => editor.quit = true,
 
+                Event::TextInput { text, .. } if editor.is_editing_title() => {
+                    editor.title_push_str(&text);
+                }
+
                 Event::KeyDown {
                     keycode: Some(key),
                     keymod,
                     ..
                 } => {
+                    let ctrl = keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD);
+                    if editor.is_editing_title() {
+                        match key {
+                            Keycode::Return | Keycode::KpEnter => editor.confirm_title(),
+                            Keycode::Escape => editor.cancel_title(),
+                            Keycode::Backspace if ctrl => editor.title_clear(),
+                            Keycode::U if ctrl => editor.title_clear(),
+                            Keycode::Backspace => editor.title_backspace(),
+                            _ => {}
+                        }
+                        continue;
+                    }
                     if matches!(key, Keycode::LCtrl | Keycode::RCtrl) {
                         editor.pan.press(key);
                     }
-                    let ctrl = keymod.intersects(Mod::LCTRLMOD | Mod::RCTRLMOD);
                     let shift = keymod.intersects(Mod::LSHIFTMOD | Mod::RSHIFTMOD);
                     if key == Keycode::Escape && editor.overlay.is_some() {
                         // Esc dismisses an open overlay before it means "quit".
@@ -214,6 +230,15 @@ fn main() -> Result<(), String> {
 
         if editor.quit {
             break 'running;
+        }
+
+        if editor.is_editing_title() != text_input_active {
+            text_input_active = editor.is_editing_title();
+            if text_input_active {
+                video_subsystem.text_input().start();
+            } else {
+                video_subsystem.text_input().stop();
+            }
         }
 
         editor.apply_switch();
@@ -335,6 +360,7 @@ fn main() -> Result<(), String> {
             editor.current,
             editor.mode,
             editor.deco_layer,
+            editor.is_editing_title(),
         );
         if editor.quit_confirm {
             draw_quit_confirm_banner(&mut canvas);
@@ -347,6 +373,9 @@ fn main() -> Result<(), String> {
                 overlay,
                 editor.overlay_scroll,
             );
+        }
+        if let Some(draft) = &editor.editing_title {
+            draw_title_dialog(&mut canvas, draft, &editor.docs[editor.current].level.id);
         }
 
         canvas.present();
@@ -365,6 +394,7 @@ fn print_controls() {
     println!("  Ctrl+Arrow  : grow canvas at that edge Ctrl+Shift+Arrow: shrink that edge");
     println!("  G           : toggle grid              Ctrl+S      : save level");
     println!("  C / Y-LOCK  : toggle camera bottom Y-lock (hides area above bottom screen until entered)");
+    println!("  T / TITLE   : edit the current level's title");
     println!(
         "  Modes (toolbar/keys): F1 Normal tiles | F2 path blocks | F3 decorations | F4 exit doors | F5 select"
     );

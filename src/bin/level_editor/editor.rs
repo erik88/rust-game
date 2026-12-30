@@ -17,9 +17,9 @@ use crate::layout::PAN_SPEED;
 use crate::layout::{
     BLOCK_BTN, CAM_LOCK_BTN, DECO_BTN, EXIT_BTN, HUD_TOP, LEVELS_BTN, MAX_OVERLAY_ROWS, NORMAL_BTN,
     PATH_LOOP_BTN, PATH_NEW_BTN, PLAY_BTN, RESIZE_BOT_BTN, RESIZE_LEFT_BTN, RESIZE_RIGHT_BTN,
-    RESIZE_TOP_BTN, SELECT_BTN, TILE_AREA_TOP, TOP_BAR_HEIGHT, VIEW_WIDTH, cursor_tile,
-    cursor_tile_i, exit_dest_btn, in_deco_picker, in_overlay, overlay_row_at, palette_slot_at,
-    picker_sprite_at,
+    RESIZE_TOP_BTN, SELECT_BTN, TILE_AREA_TOP, TITLE_BTN, TOP_BAR_HEIGHT, VIEW_WIDTH, cursor_tile,
+    cursor_tile_i, exit_dest_btn, in_deco_picker, in_overlay, in_title_dialog, overlay_row_at,
+    palette_slot_at, picker_sprite_at,
 };
 use crate::path_edit::{self, Drag, toggle_deadly, toggle_loop};
 use crate::select::{SelectDrag, Selection, clamp_move_target, move_selection};
@@ -145,6 +145,8 @@ pub enum UICommand {
     ToggleGrid,
     /// Toggle keeping the in-game camera Y-locked to the bottom of the level.
     ToggleCameraLockBottom,
+    /// Open the modal prompt to edit the current level's title (`name:`).
+    EditTitle,
     /// Open the full-list level browser overlay (click a row to jump).
     OpenLevels,
     /// Close any open overlay.
@@ -199,6 +201,8 @@ pub struct Editor {
     pub overlay: Option<Overlay>,
     /// Top visible row index when the level overlay scrolls.
     pub overlay_scroll: usize,
+    /// Draft title text while the level-title edit dialog is open.
+    pub editing_title: Option<String>,
     /// Rendered view of the current level, rebuilt from it whenever `dirty`.
     pub tilemap: TileMap,
     pub player: Player,
@@ -244,6 +248,7 @@ impl Editor {
             select_drag: None,
             overlay: None,
             overlay_scroll: 0,
+            editing_title: None,
             tilemap,
             player,
             dirty: false,
@@ -257,6 +262,60 @@ impl Editor {
     /// True if any open document has unsaved edits.
     pub fn has_unsaved(&self) -> bool {
         self.docs.iter().any(|d| d.modified)
+    }
+
+    /// True while the level-title edit dialog is open.
+    pub fn is_editing_title(&self) -> bool {
+        self.editing_title.is_some()
+    }
+
+    /// Append printable ASCII characters to the in-progress level title.
+    pub fn title_push_str(&mut self, text: &str) {
+        const MAX_TITLE_LEN: usize = 60;
+        let Some(draft) = self.editing_title.as_mut() else {
+            return;
+        };
+        for ch in text.chars() {
+            if draft.len() >= MAX_TITLE_LEN {
+                break;
+            }
+            if (' '..='~').contains(&ch) {
+                draft.push(ch);
+            }
+        }
+    }
+
+    /// Delete the last character from the in-progress level title.
+    pub fn title_backspace(&mut self) {
+        if let Some(draft) = self.editing_title.as_mut() {
+            draft.pop();
+        }
+    }
+
+    /// Clear the in-progress level title buffer.
+    pub fn title_clear(&mut self) {
+        if let Some(draft) = self.editing_title.as_mut() {
+            draft.clear();
+        }
+    }
+
+    /// Commit the edited title to the current level and close the dialog.
+    pub fn confirm_title(&mut self) {
+        let Some(draft) = self.editing_title.take() else {
+            return;
+        };
+        let trimmed = draft.trim().to_string();
+        let doc = &mut self.docs[self.current];
+        if doc.level.name != trimmed {
+            doc.level.name = trimmed;
+            doc.modified = true;
+            self.retitle = true;
+        }
+    }
+
+    /// Discard the in-progress title edit and close the dialog.
+    pub fn cancel_title(&mut self) {
+        self.editing_title = None;
     }
 
     /// Dismiss any pending unsaved-quit confirmation prompt.
@@ -392,6 +451,11 @@ impl Editor {
                 );
                 self.mark_changed();
             }
+            UICommand::EditTitle => {
+                self.overlay = None;
+                self.pan.clear();
+                self.editing_title = Some(self.docs[self.current].level.name.clone());
+            }
             UICommand::OpenLevels => {
                 self.open_overlay(Overlay::Jump);
             }
@@ -454,7 +518,11 @@ impl Editor {
     /// Handle a mouse-button press anywhere in the editor window.
     pub fn pointer_down(&mut self, mouse_btn: MouseButton, x: i32, y: i32) {
         self.clear_quit_confirm();
-        if self.overlay.is_some() {
+        if self.editing_title.is_some() {
+            if mouse_btn == MouseButton::Left && !in_title_dialog(x, y) {
+                self.cancel_title();
+            }
+        } else if self.overlay.is_some() {
             // While the level overlay is up it captures every click.
             self.overlay_click(mouse_btn, x, y);
         } else if y < TOP_BAR_HEIGHT {
@@ -471,7 +539,7 @@ impl Editor {
     /// Handle pointer motion while a mouse button may be held.
     pub fn pointer_drag(&mut self, x: i32, y: i32, left: bool, right: bool) {
         self.mouse = (x, y);
-        if self.overlay.is_some() {
+        if self.editing_title.is_some() || self.overlay.is_some() {
             return;
         }
         match self.mode {
@@ -972,9 +1040,8 @@ impl Editor {
             ""
         };
         let title = format!(
-            "Level Editor  [{}/{}]  {}{}   |   {}x{}   |   {}{}",
-            self.current + 1,
-            self.docs.len(),
+            "Level Editor  [Lv {}]  {}{}   |   {}x{}   |   {}{}",
+            level_code(&doc.level.id, self.current),
             name,
             modified,
             doc.level.width(),
@@ -984,6 +1051,22 @@ impl Editor {
         );
         let _ = canvas.window_mut().set_title(&title);
     }
+}
+
+/// Short display number for a level, derived from its `id` when it starts with
+/// `"level"` followed by digits (e.g. `"level04"` -> `"4"`, `"level04b"` ->
+/// `"4b"`, `"level11"` -> `"11"`), falling back to its 1-based index otherwise.
+pub fn level_code(id: &str, fallback_index: usize) -> String {
+    if let Some(rest) = id.strip_prefix("level") {
+        let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits_len > 0 {
+            let (digits, suffix) = rest.split_at(digits_len);
+            let trimmed = digits.trim_start_matches('0');
+            let num = if trimmed.is_empty() { "0" } else { trimmed };
+            return format!("{num}{suffix}");
+        }
+    }
+    (fallback_index + 1).to_string()
 }
 
 /// Map a key press (with its modifiers) to the [`UICommand`] it triggers, if
@@ -1013,6 +1096,7 @@ pub fn key_command(key: Keycode, ctrl: bool, shift: bool, mode: Mode) -> Option<
         Keycode::Home => UICommand::Home,
         Keycode::G => UICommand::ToggleGrid,
         Keycode::C if !ctrl => UICommand::ToggleCameraLockBottom,
+        Keycode::T if !ctrl => UICommand::EditTitle,
         Keycode::F1 => UICommand::SetMode(Mode::Normal),
         Keycode::F2 => UICommand::SetMode(Mode::Path),
         Keycode::F3 => UICommand::CycleDecoMode,
@@ -1050,6 +1134,8 @@ pub fn topbar_command(btn: MouseButton, x: i32, y: i32) -> Option<UICommand> {
             return Some(UICommand::SetMode(Mode::Select));
         } else if CAM_LOCK_BTN.contains(x, y) {
             return Some(UICommand::ToggleCameraLockBottom);
+        } else if TITLE_BTN.contains(x, y) {
+            return Some(UICommand::EditTitle);
         } else if PLAY_BTN.contains(x, y) {
             return Some(UICommand::Play);
         }
@@ -1289,5 +1375,61 @@ mod tests {
 
         ed.execute(UICommand::ToggleCameraLockBottom);
         assert!(!ed.docs[0].level.camera_lock_bottom);
+    }
+
+    #[test]
+    fn level_code_formats_main_and_branch_ids() {
+        assert_eq!(level_code("level01", 0), "1");
+        assert_eq!(level_code("level04", 3), "4");
+        assert_eq!(level_code("level04b", 4), "4b");
+        assert_eq!(level_code("level06b", 7), "6b");
+        assert_eq!(level_code("level11", 12), "11");
+        assert_eq!(level_code("level00", 0), "0");
+        assert_eq!(level_code("custom", 5), "6");
+        assert_eq!(level_code("", 2), "3");
+    }
+
+    #[test]
+    fn title_edit_updates_name_and_marks_modified_only_on_change() {
+        let mut ed = test_editor();
+        ed.docs[0].level.name = "Old Name".to_string();
+
+        let (cx, cy) = TITLE_BTN.center();
+        assert_eq!(
+            topbar_command(MouseButton::Left, cx, cy),
+            Some(UICommand::EditTitle)
+        );
+        assert_eq!(
+            key_command(Keycode::T, false, false, Mode::Normal),
+            Some(UICommand::EditTitle)
+        );
+
+        // Cancel leaves the name untouched and clean.
+        ed.execute(UICommand::EditTitle);
+        assert_eq!(ed.editing_title.as_deref(), Some("Old Name"));
+        ed.title_push_str("!!!");
+        ed.cancel_title();
+        assert_eq!(ed.editing_title, None);
+        assert_eq!(ed.docs[0].level.name, "Old Name");
+        assert!(!ed.docs[0].modified);
+
+        // Confirming unchanged text does not mark modified.
+        ed.execute(UICommand::EditTitle);
+        ed.confirm_title();
+        assert!(!ed.docs[0].modified);
+
+        // Editing, filtering non-ASCII/control chars, backspacing, and confirming.
+        ed.execute(UICommand::EditTitle);
+        ed.title_clear();
+        ed.title_push_str("  New\n Title\t!  ");
+        ed.title_backspace();
+        ed.title_backspace();
+        ed.title_backspace();
+        ed.title_push_str("? ");
+        ed.confirm_title();
+        assert_eq!(ed.editing_title, None);
+        assert_eq!(ed.docs[0].level.name, "New Title?");
+        assert!(ed.docs[0].modified);
+        assert!(ed.retitle);
     }
 }

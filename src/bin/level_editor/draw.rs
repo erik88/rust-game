@@ -12,14 +12,15 @@ use rustgame::player::{PLAYER_HEIGHT, PLAYER_WIDTH};
 use rustgame::tilemap::TileMap;
 use rustgame::tiles::{self, TILE_SIZE, TilePos};
 
-use crate::editor::{Document, Mode, Overlay};
+use crate::editor::{Document, Mode, Overlay, level_code};
 use crate::layout::{
     BLOCK_BTN, BTN_H, BTN_Y, ButtonRect, CAM_LOCK_BTN, DECO_BTN, EXIT_BTN, HUD_HEIGHT,
     HUD_MARGIN_X, HUD_TOP, LEVELS_BTN, MAX_OVERLAY_ROWS, NORMAL_BTN, OVERLAY_PAD, OVERLAY_ROW_H,
     OVERLAY_TITLE_H, PATH_LOOP_BTN, PATH_NEW_BTN, PICKER_CELL, PICKER_H, PICKER_ROWS, PICKER_W,
     PICKER_X, PICKER_Y, PLAY_BTN, PLAY_HEIGHT, RESIZE_BOT_BTN, RESIZE_LEFT_BTN, RESIZE_RIGHT_BTN,
-    RESIZE_TOP_BTN, SELECT_BTN, SLOT, SLOT_PAD, TILE_AREA_TOP, TOP_BAR_HEIGHT, VIEW_HEIGHT,
-    VIEW_WIDTH, cursor_tile_i, exit_dest_btn, in_deco_picker, overlay_rect, overlay_visible_rows,
+    RESIZE_TOP_BTN, SELECT_BTN, SLOT, SLOT_PAD, TILE_AREA_TOP, TITLE_BTN, TOP_BAR_HEIGHT,
+    VIEW_HEIGHT, VIEW_WIDTH, cursor_tile_i, exit_dest_btn, in_deco_picker, overlay_rect,
+    overlay_visible_rows, title_dialog_rect,
 };
 use crate::select::{SelectDrag, Selection, clamp_move_target};
 use crate::tools::Tool;
@@ -742,7 +743,7 @@ pub fn draw_level_overlay(
             } else {
                 doc.level.name.as_str()
             };
-            let label = format!("{:>2}  {}  [{}]", i + 1, name, doc.level.id);
+            let label = format!("{:>3}  {}  [{}]", level_code(&doc.level.id, i), name, doc.level.id);
             let color = if i == current {
                 Color::RGB(255, 235, 90)
             } else {
@@ -750,7 +751,7 @@ pub fn draw_level_overlay(
             };
             font::draw_text(canvas, r.x() + OVERLAY_PAD + 4, ry + 4, &label, color, 1);
         } else {
-            let label = format!("--  End of Game  [{}]", rustgame::level::END_DEST);
+            let label = format!(" --  End of Game  [{}]", rustgame::level::END_DEST);
             font::draw_text(
                 canvas,
                 r.x() + OVERLAY_PAD + 4,
@@ -761,6 +762,68 @@ pub fn draw_level_overlay(
             );
         }
     }
+}
+
+/// Draw the modal dialog for editing the current level's title (`name:`).
+pub fn draw_title_dialog(canvas: &mut WindowCanvas, draft: &str, level_id: &str) {
+    let r = title_dialog_rect();
+
+    canvas.set_draw_color(Color::RGBA(0, 0, 0, 150));
+    let _ = canvas.fill_rect(Rect::new(0, 0, VIEW_WIDTH, VIEW_HEIGHT));
+    canvas.set_draw_color(Color::RGB(28, 28, 38));
+    let _ = canvas.fill_rect(r);
+    canvas.set_draw_color(Color::RGB(95, 95, 125));
+    let _ = canvas.draw_rect(r);
+
+    font::draw_text(
+        canvas,
+        r.x() + OVERLAY_PAD,
+        r.y() + 8,
+        "Edit level title  (Enter to save, Esc to cancel)",
+        Color::RGB(255, 235, 90),
+        1,
+    );
+    canvas.set_draw_color(Color::RGB(70, 70, 95));
+    let sep_y = r.y() + OVERLAY_TITLE_H - 2;
+    let _ = canvas.draw_line(
+        (r.x() + OVERLAY_PAD, sep_y),
+        (r.x() + r.width() as i32 - OVERLAY_PAD, sep_y),
+    );
+
+    let input_rect = Rect::new(
+        r.x() + OVERLAY_PAD,
+        r.y() + OVERLAY_TITLE_H + 10,
+        r.width() - (2 * OVERLAY_PAD) as u32,
+        28,
+    );
+    canvas.set_draw_color(Color::RGB(18, 18, 26));
+    let _ = canvas.fill_rect(input_rect);
+    canvas.set_draw_color(Color::RGB(140, 175, 235));
+    let _ = canvas.draw_rect(input_rect);
+
+    let text_x = input_rect.x() + 8;
+    let text_y = input_rect.y() + (input_rect.height() as i32 - font::line_height(1)) / 2;
+    font::draw_text(canvas, text_x, text_y, draft, Color::RGB(240, 240, 248), 1);
+
+    // Caret right after the text
+    let caret_x = text_x + font::text_width(draft, 1) + 2;
+    canvas.set_draw_color(Color::RGB(255, 235, 90));
+    let _ = canvas.fill_rect(Rect::new(
+        caret_x,
+        input_rect.y() + 6,
+        2,
+        input_rect.height() - 12,
+    ));
+
+    let hint = format!("Level ID: {}   (Ctrl+U to clear)", level_id);
+    font::draw_text(
+        canvas,
+        r.x() + OVERLAY_PAD,
+        input_rect.y() + input_rect.height() as i32 + 12,
+        &hint,
+        Color::RGB(155, 155, 175),
+        1,
+    );
 }
 
 /// Draw a warning banner at the top of the play area when the user tries to
@@ -887,6 +950,7 @@ pub fn draw_top_bar(
     current: usize,
     mode: Mode,
     deco_layer: DecoLayer,
+    editing_title: bool,
 ) {
     // Background
     canvas.set_draw_color(Color::RGB(30, 30, 40));
@@ -899,7 +963,7 @@ pub fn draw_top_bar(
     );
 
     // --- Levels button (shows the current level; opens the browser) ---
-    let level_label = format!("Lv {}/{}", current + 1, docs.len());
+    let level_label = format!("Lv {}", level_code(&docs[current].level.id, current));
     draw_text_button(canvas, LEVELS_BTN, &level_label, false);
 
     // --- Mode-switch buttons (exactly one active) ---
@@ -927,6 +991,9 @@ pub fn draw_top_bar(
         "Y-LOCK",
         docs[current].level.camera_lock_bottom,
     );
+
+    // --- Level title edit button ---
+    draw_text_button(canvas, TITLE_BTN, "TITLE", editing_title);
 
     // --- Separator before resize ---
     canvas.set_draw_color(Color::RGB(80, 80, 100));

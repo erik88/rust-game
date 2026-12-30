@@ -107,6 +107,8 @@ pub const SELECT_BTN: ButtonRect =
     ButtonRect::new(MODE_BTN_X0 + 4 * MODE_BTN_STEP, BTN_Y, MODE_BTN_W, BTN_H);
 // Camera bottom Y-lock toggle button
 pub const CAM_LOCK_BTN: ButtonRect = ButtonRect::new(420, BTN_Y, 60, BTN_H);
+// Level title edit button
+pub const TITLE_BTN: ButtonRect = ButtonRect::new(488, BTN_Y, 52, BTN_H);
 // Resize buttons: left-click = grow, right-click = shrink
 pub const RESIZE_TOP_BTN: ButtonRect = ButtonRect::new(580, BTN_Y, 36, BTN_H);
 pub const RESIZE_BOT_BTN: ButtonRect = ButtonRect::new(620, BTN_Y, 36, BTN_H);
@@ -150,6 +152,24 @@ pub fn overlay_rect(count: usize) -> Rect {
     let avail = HUD_TOP - TILE_AREA_TOP;
     let y = (TILE_AREA_TOP + (avail - h) / 2).max(TILE_AREA_TOP + 8);
     Rect::new(x, y, OVERLAY_W as u32, h as u32)
+}
+
+// Level-title edit modal dialog layout.
+pub const TITLE_DIALOG_W: i32 = 460;
+pub const TITLE_DIALOG_H: i32 = 104;
+
+/// Bounding rect of the centred level-title edit dialog.
+pub fn title_dialog_rect() -> Rect {
+    let x = (VIEW_WIDTH as i32 - TITLE_DIALOG_W) / 2;
+    let avail = HUD_TOP - TILE_AREA_TOP;
+    let y = TILE_AREA_TOP + (avail - TITLE_DIALOG_H) / 2;
+    Rect::new(x, y, TITLE_DIALOG_W as u32, TITLE_DIALOG_H as u32)
+}
+
+/// Whether a screen position falls inside the level-title edit dialog.
+pub fn in_title_dialog(x: i32, y: i32) -> bool {
+    let r = title_dialog_rect();
+    x >= r.x() && x < r.x() + r.width() as i32 && y >= r.y() && y < r.y() + r.height() as i32
 }
 
 /// Index of the overlay list row under a screen position, if any, accounting for
