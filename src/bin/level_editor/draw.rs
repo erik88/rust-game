@@ -16,7 +16,8 @@ use crate::editor::{Document, Mode, Overlay, level_code};
 use crate::layout::{
     BLOCK_BTN, BTN_H, BTN_Y, ButtonRect, CAM_LOCK_BTN, DECO_BTN, EXIT_BTN, HUD_HEIGHT,
     HUD_MARGIN_X, HUD_TOP, LEVELS_BTN, MAX_OVERLAY_ROWS, NORMAL_BTN, OVERLAY_PAD, OVERLAY_ROW_H,
-    OVERLAY_TITLE_H, PATH_LOOP_BTN, PATH_NEW_BTN, PICKER_CELL, PICKER_H, PICKER_ROWS, PICKER_W,
+    OVERLAY_TITLE_H, PATH_DEADLY_BTN, PATH_DEL_BTN, PATH_LOOP_BTN, PATH_NEW_BTN, PICKER_CELL,
+    PICKER_H, PICKER_ROWS, PICKER_W,
     PICKER_X, PICKER_Y, PLAY_BTN, PLAY_HEIGHT, RESIZE_BOT_BTN, RESIZE_LEFT_BTN, RESIZE_RIGHT_BTN,
     RESIZE_TOP_BTN, SELECT_BTN, SLOT, SLOT_PAD, TILE_AREA_TOP, TITLE_BTN, TOP_BAR_HEIGHT,
     VIEW_HEIGHT, VIEW_WIDTH, cursor_tile_i, exit_dest_btn, in_deco_picker, overlay_move_buttons,
@@ -450,115 +451,178 @@ pub fn draw_deco_picker(canvas: &mut WindowCanvas, tilemap_texture: &Texture, se
     }
 }
 
-/// Draw the path-mode action menu in the HUD bar: a "new block" button and a
-/// "toggle loop" button. The new-block button shows a path glyph with a `+` and
-/// lights up green while a fresh block is armed (the next level click starts it).
-/// The loop button's glyph reflects the active block's current state - a full
-/// rectangle with corner nodes for a loop, an open "C" for an open path - and
-/// lights up while it is a loop. Dimmed when there is no active block to act on.
+/// Draw the path-mode action menu in the HUD bar: labeled buttons for New
+/// block, Loop toggle, Deadly toggle, and Delete block, followed by a status
+/// line for the active block and keyboard shortcut hints.
 pub fn draw_path_menu(
     canvas: &mut WindowCanvas,
     level: &LevelData,
     active_block: Option<usize>,
     start_new: bool,
 ) {
+    let active = active_block.and_then(|b| level.path_blocks.get(b));
+    let has_active = active.is_some();
+    let is_loop = active.is_some_and(|blk| blk.closed);
+    let is_deadly = active.is_some_and(|blk| blk.deadly);
+
     // --- New-block button ---
-    let nb = PATH_NEW_BTN;
-    draw_button_frame(
+    draw_colored_text_button(
         canvas,
-        nb,
+        PATH_NEW_BTN,
+        "+ NEW",
         if start_new {
-            Color::RGB(40, 70, 50)
+            (
+                Color::RGB(40, 75, 52),
+                Color::RGB(120, 225, 150),
+                Color::RGB(165, 245, 185),
+            )
         } else {
-            Color::RGB(45, 45, 58)
-        },
-        if start_new {
-            Color::RGB(120, 220, 150)
-        } else {
-            Color::RGB(90, 130, 100)
+            (
+                Color::RGB(45, 45, 58),
+                Color::RGB(90, 130, 100),
+                Color::RGB(185, 225, 195),
+            )
         },
     );
-
-    // Glyph: a short two-segment path with node dots, plus a `+` marking "add".
-    let nglyph = if start_new {
-        Color::RGB(150, 230, 175)
-    } else {
-        Color::RGB(150, 200, 165)
-    };
-    canvas.set_draw_color(nglyph);
-    let (_, ncy) = nb.center();
-    let nodes = [
-        (nb.x + 12, ncy + 5),
-        (nb.x + 22, ncy + 5),
-        (nb.x + 22, ncy - 5),
-    ];
-    for w in nodes.windows(2) {
-        let _ = canvas.draw_line(w[0], w[1]);
-    }
-    for n in nodes {
-        fill_circle(canvas, n.0, n.1, 2);
-    }
-    // A `+` to the right of the path, signalling a new block.
-    let (pcx, pcy) = (nb.x + 38, ncy);
-    let arm = 5;
-    let _ = canvas.draw_line((pcx - arm, pcy), (pcx + arm, pcy));
-    let _ = canvas.draw_line((pcx - arm, pcy + 1), (pcx + arm, pcy + 1));
-    let _ = canvas.draw_line((pcx, pcy - arm), (pcx, pcy + arm));
-    let _ = canvas.draw_line((pcx + 1, pcy - arm), (pcx + 1, pcy + arm));
 
     // --- Toggle-loop button ---
-    let closed = active_block
-        .and_then(|b| level.path_blocks.get(b))
-        .map(|blk| blk.closed);
-    let lit = closed == Some(true);
-    let has_active = closed.is_some();
-
-    let b = PATH_LOOP_BTN;
-    draw_button_frame(
+    draw_colored_text_button(
         canvas,
-        b,
-        if lit {
-            Color::RGB(80, 75, 40)
-        } else {
-            Color::RGB(45, 45, 58)
-        },
-        if lit {
-            Color::RGB(255, 235, 90)
+        PATH_LOOP_BTN,
+        "LOOP",
+        if is_loop {
+            (
+                Color::RGB(80, 75, 40),
+                Color::RGB(255, 235, 90),
+                Color::RGB(255, 235, 90),
+            )
         } else if has_active {
-            Color::RGB(100, 200, 235)
+            (
+                Color::RGB(45, 45, 58),
+                Color::RGB(100, 175, 215),
+                Color::RGB(205, 220, 235),
+            )
         } else {
-            Color::RGB(80, 80, 100)
+            (
+                Color::RGB(38, 38, 48),
+                Color::RGB(70, 70, 88),
+                Color::RGB(110, 110, 130),
+            )
         },
     );
 
-    // Loop glyph: top, left and bottom edges of a small rectangle are always
-    // drawn; the right edge is only closed when the active block is a loop.
-    let glyph = if lit {
-        Color::RGB(255, 235, 90)
-    } else if has_active {
-        Color::RGB(160, 200, 230)
+    // --- Toggle-deadly button ---
+    draw_colored_text_button(
+        canvas,
+        PATH_DEADLY_BTN,
+        "DEADLY",
+        if is_deadly {
+            (
+                Color::RGB(92, 36, 92),
+                Color::RGB(235, 105, 235),
+                Color::RGB(255, 175, 255),
+            )
+        } else if has_active {
+            (
+                Color::RGB(45, 45, 58),
+                Color::RGB(155, 90, 155),
+                Color::RGB(220, 190, 225),
+            )
+        } else {
+            (
+                Color::RGB(38, 38, 48),
+                Color::RGB(70, 70, 88),
+                Color::RGB(110, 110, 130),
+            )
+        },
+    );
+
+    // --- Delete-block button ---
+    draw_colored_text_button(
+        canvas,
+        PATH_DEL_BTN,
+        "DEL",
+        if has_active {
+            (
+                Color::RGB(65, 38, 42),
+                Color::RGB(190, 95, 100),
+                Color::RGB(240, 180, 185),
+            )
+        } else {
+            (
+                Color::RGB(38, 38, 48),
+                Color::RGB(70, 70, 88),
+                Color::RGB(110, 110, 130),
+            )
+        },
+    );
+
+    // --- Status readout & shortcut hints ---
+    let info_x = PATH_DEL_BTN.x + PATH_DEL_BTN.w as i32 + 16;
+    let (status, status_color) = if start_new {
+        (
+            "New block: click grid to place first point".to_string(),
+            Color::RGB(150, 235, 175),
+        )
+    } else if let Some(b) = active_block
+        && let Some(blk) = level.path_blocks.get(b)
+    {
+        let kind = if blk.deadly { "Deadly" } else { "Solid" };
+        let shape = if blk.closed { "Loop" } else { "Open" };
+        let color = if blk.deadly {
+            Color::RGB(245, 160, 245)
+        } else {
+            Color::RGB(230, 230, 242)
+        };
+        (
+            format!(
+                "Block {}/{}   -   {}, {} ({} pts)",
+                b + 1,
+                level.path_blocks.len(),
+                kind,
+                shape,
+                blk.points.len()
+            ),
+            color,
+        )
+    } else if level.path_blocks.is_empty() {
+        (
+            "No path blocks yet - click grid to create one".to_string(),
+            Color::RGB(185, 185, 205),
+        )
     } else {
-        Color::RGB(110, 110, 130)
+        (
+            format!(
+                "{} path block(s) - click a point/edge or press Tab",
+                level.path_blocks.len()
+            ),
+            Color::RGB(185, 185, 205),
+        )
     };
-    canvas.set_draw_color(glyph);
+    font::draw_text(canvas, info_x, HUD_TOP + 13, &status, status_color, 1);
+    font::draw_text(
+        canvas,
+        info_x,
+        HUD_TOP + 32,
+        "N: new   L: loop   X: deadly   Tab: cycle   Del: delete",
+        Color::RGB(140, 140, 165),
+        1,
+    );
+}
+
+/// Draw a rectangular button with a centred text label using explicit
+/// `(fill, border, text)` colours.
+fn draw_colored_text_button(
+    canvas: &mut WindowCanvas,
+    b: ButtonRect,
+    label: &str,
+    (fill, border, text): (Color, Color, Color),
+) {
+    draw_button_frame(canvas, b, fill, border);
+    let w = font::text_width(label, 1);
+    let h = font::line_height(1);
     let (cx, cy) = b.center();
-    let (gw, gh) = (16, 12);
-    let (l, t, ri, bo) = (cx - gw / 2, cy - gh / 2, cx + gw / 2, cy + gh / 2);
-    let _ = canvas.draw_line((l, t), (ri, t));
-    let _ = canvas.draw_line((l, t), (l, bo));
-    let _ = canvas.draw_line((l, bo), (ri, bo));
-    if lit {
-        // Closed loop: complete the rectangle and mark the corners like the
-        // path overlay's control points.
-        let _ = canvas.draw_line((ri, t), (ri, bo));
-        for (px, py) in [(l, t), (ri, t), (ri, bo), (l, bo)] {
-            fill_circle(canvas, px, py, 2);
-        }
-    } else {
-        // Open path: leave the right side open, capping the two free ends.
-        fill_circle(canvas, ri, t, 2);
-        fill_circle(canvas, ri, bo, 2);
-    }
+    font::draw_text(canvas, cx - w / 2, cy - h / 2, label, text, 1);
 }
 
 /// Draw a rectangular button with a centred text label, lit yellow when active.

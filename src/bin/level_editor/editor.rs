@@ -16,10 +16,11 @@ use rustgame::tiles::{self, TILE_SIZE, TilePos};
 use crate::layout::PAN_SPEED;
 use crate::layout::{
     BLOCK_BTN, CAM_LOCK_BTN, DECO_BTN, EXIT_BTN, HUD_TOP, LEVELS_BTN, MAX_OVERLAY_ROWS, NORMAL_BTN,
-    PATH_LOOP_BTN, PATH_NEW_BTN, PLAY_BTN, RESIZE_BOT_BTN, RESIZE_LEFT_BTN, RESIZE_RIGHT_BTN,
-    RESIZE_TOP_BTN, SELECT_BTN, TILE_AREA_TOP, TITLE_BTN, TOP_BAR_HEIGHT, VIEW_WIDTH, cursor_tile,
-    cursor_tile_i, exit_dest_btn, in_deco_picker, in_overlay, in_title_dialog,
-    overlay_move_buttons, overlay_row_at, palette_slot_at, picker_sprite_at,
+    PATH_DEADLY_BTN, PATH_DEL_BTN, PATH_LOOP_BTN, PATH_NEW_BTN, PLAY_BTN, RESIZE_BOT_BTN,
+    RESIZE_LEFT_BTN, RESIZE_RIGHT_BTN, RESIZE_TOP_BTN, SELECT_BTN, TILE_AREA_TOP, TITLE_BTN,
+    TOP_BAR_HEIGHT, VIEW_WIDTH, cursor_tile, cursor_tile_i, exit_dest_btn, in_deco_picker,
+    in_overlay, in_title_dialog, overlay_move_buttons, overlay_row_at, palette_slot_at,
+    picker_sprite_at,
 };
 use crate::path_edit::{self, Drag, toggle_deadly, toggle_loop};
 use crate::reorder::{group_index_for, level_groups, move_group};
@@ -1223,6 +1224,10 @@ pub fn path_menu_command(btn: MouseButton, x: i32, y: i32) -> Option<UICommand> 
         Some(UICommand::NewBlock)
     } else if PATH_LOOP_BTN.contains(x, y) {
         Some(UICommand::ToggleLoop)
+    } else if PATH_DEADLY_BTN.contains(x, y) {
+        Some(UICommand::ToggleDeadly)
+    } else if PATH_DEL_BTN.contains(x, y) {
+        Some(UICommand::DeleteBlock)
     } else {
         None
     }
@@ -1484,5 +1489,20 @@ mod tests {
         assert_eq!(ed.docs[0].level.name, "New Title?");
         assert!(ed.docs[0].modified);
         assert!(ed.retitle);
+    }
+
+    #[test]
+    fn path_menu_buttons_map_to_commands() {
+        let cases = [
+            (PATH_NEW_BTN, UICommand::NewBlock),
+            (PATH_LOOP_BTN, UICommand::ToggleLoop),
+            (PATH_DEADLY_BTN, UICommand::ToggleDeadly),
+            (PATH_DEL_BTN, UICommand::DeleteBlock),
+        ];
+        for (btn, expected) in cases {
+            let (cx, cy) = btn.center();
+            assert_eq!(path_menu_command(MouseButton::Left, cx, cy), Some(expected));
+            assert_eq!(path_menu_command(MouseButton::Right, cx, cy), None);
+        }
     }
 }

@@ -58,19 +58,31 @@ pub const SLOT: i32 = 40;
 pub const SLOT_PAD: i32 = 6;
 pub const HUD_MARGIN_X: i32 = 8;
 
-// Path-mode action menu, drawn in the (otherwise empty) HUD bar while in path
-// mode. It holds a "new block" button and a "toggle loop" button.
+// Path-mode action menu, drawn in the HUD bar while in path mode:
+// New block, Loop toggle, Deadly toggle, and Delete block.
 pub const PATH_MENU_BTN_H: i32 = 36;
 pub const PATH_NEW_BTN: ButtonRect = ButtonRect::new(
     HUD_MARGIN_X,
     HUD_TOP + (HUD_HEIGHT - PATH_MENU_BTN_H) / 2,
-    52,
+    68,
     PATH_MENU_BTN_H as u32,
 );
 pub const PATH_LOOP_BTN: ButtonRect = ButtonRect::new(
     PATH_NEW_BTN.x + PATH_NEW_BTN.w as i32 + 8,
     PATH_NEW_BTN.y,
-    52,
+    68,
+    PATH_MENU_BTN_H as u32,
+);
+pub const PATH_DEADLY_BTN: ButtonRect = ButtonRect::new(
+    PATH_LOOP_BTN.x + PATH_LOOP_BTN.w as i32 + 8,
+    PATH_NEW_BTN.y,
+    76,
+    PATH_MENU_BTN_H as u32,
+);
+pub const PATH_DEL_BTN: ButtonRect = ButtonRect::new(
+    PATH_DEADLY_BTN.x + PATH_DEADLY_BTN.w as i32 + 8,
+    PATH_NEW_BTN.y,
+    56,
     PATH_MENU_BTN_H as u32,
 );
 

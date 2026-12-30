@@ -412,8 +412,8 @@ fn print_controls() {
     );
     println!("                (world tiles only; exit doors and coins moved to Exit mode)");
     println!("  Path mode   : left-click adds points / drags points & edges, right-click deletes");
-    println!("                N new block, L open/close loop, Tab cycle, Del remove block");
-    println!("                (bottom bar shows New-block and Toggle-loop buttons)");
+    println!("                N new block, L open/close loop, X solid/deadly, Tab cycle, Del remove block");
+    println!("                (bottom bar shows +NEW, LOOP, DEADLY, DEL buttons and active block status)");
     println!(
         "  Deco mode   : click picker to choose a sprite, left-click places, right-click erases"
     );
