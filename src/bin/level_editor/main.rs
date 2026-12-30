@@ -81,12 +81,17 @@ fn parse_scale_flag() -> Result<Option<u32>, String> {
 fn main() -> Result<(), String> {
     let scale = parse_scale_flag()?;
 
-    let docs: Vec<Document> = level::load_dir_entries("levels")?
+    let docs: Vec<Document> = level::load_dir_entries_lenient("levels")?
         .into_iter()
-        .map(|(path, level)| Document {
-            path,
-            level,
-            modified: false,
+        .map(|(path, level, warnings)| {
+            for w in &warnings {
+                eprintln!("warning: {}: {} (repaired; press Ctrl+S to save)", path.display(), w);
+            }
+            Document {
+                path,
+                level,
+                modified: !warnings.is_empty(),
+            }
         })
         .collect();
     if docs.is_empty() {

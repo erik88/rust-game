@@ -57,6 +57,12 @@ pub fn apply_tool(
             level.tiles[ty][tx] = tiles::EMPTY;
         }
         Tool::Tile(n) => {
+            // Never paint a tile over the player's spawn cell: `to_text`
+            // writes `P` at `spawn_tile()`, which would hide the tile and
+            // leave an orphan `exit:` line if `n` were a door.
+            if level.spawn_tile() == (tx, ty) {
+                return false;
+            }
             if level.tiles[ty][tx] == n {
                 return false;
             }
@@ -208,6 +214,24 @@ mod tests {
 
         // Erasing the door drops its exit entry so the file stays valid.
         assert!(apply_tool(&mut level, Tool::Erase, "level02", x, y, 0.0, 0.0));
+        assert!(level.exits.is_empty());
+    }
+
+    #[test]
+    fn painting_a_tile_cannot_overwrite_spawn_cell() {
+        let mut level = empty_level();
+        let (sx, sy) = level.spawn_tile();
+        let (x, y) = click_at(sx as i32, sy as i32);
+        assert!(!apply_tool(
+            &mut level,
+            Tool::Tile(tiles::EXIT),
+            "level02",
+            x,
+            y,
+            0.0,
+            0.0
+        ));
+        assert_eq!(level.tiles[sy][sx], tiles::EMPTY);
         assert!(level.exits.is_empty());
     }
 }

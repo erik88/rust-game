@@ -161,7 +161,20 @@ pub struct LevelData {
 }
 
 impl LevelData {
+    /// Parse a level from its text representation.
     pub fn parse(text: &str) -> Result<LevelData, String> {
+        Self::parse_inner(text, false).map(|(level, _)| level)
+    }
+
+    /// Parse a level forgivingly for the level editor: recoverable problems
+    /// (such as stray/missing `exit:` headers, malformed header lines, unknown
+    /// tile characters, or a missing spawn) are repaired in-place and reported
+    /// as human-readable warnings instead of failing to open the file.
+    pub fn parse_lenient(text: &str) -> Result<(LevelData, Vec<String>), String> {
+        Self::parse_inner(text, true)
+    }
+
+    fn parse_inner(text: &str, lenient: bool) -> Result<(LevelData, Vec<String>), String> {
         let mut id = String::new();
         let mut name = String::new();
         let mut path_blocks: Vec<PathBlock> = Vec::new();
@@ -170,6 +183,17 @@ impl LevelData {
         let mut camera_lock_bottom = false;
         let mut grid_lines: Vec<&str> = Vec::new();
         let mut in_grid = false;
+        let mut warnings: Vec<String> = Vec::new();
+
+        macro_rules! fail_or_warn {
+            ($msg:expr) => {
+                if lenient {
+                    warnings.push($msg);
+                } else {
+                    return Err($msg);
+                }
+            };
+        }
 
         for line in text.lines() {
             if !in_grid {
@@ -182,25 +206,40 @@ impl LevelData {
                         "id" => {
                             let val = value.trim();
                             if val.split_whitespace().count() > 1 {
-                                return Err(format!("level id '{}' cannot contain whitespace", val));
+                                fail_or_warn!(format!(
+                                    "level id '{}' cannot contain whitespace",
+                                    val
+                                ));
+                            } else {
+                                id = val.to_string();
                             }
-                            id = val.to_string();
                         }
                         "name" => name = value.trim().to_string(),
-                        "exit" => exits.push(parse_exit(value.trim())?),
-                        "block" => path_blocks.push(parse_path_block(value.trim(), false)?),
-                        "deathblock" => path_blocks.push(parse_path_block(value.trim(), true)?),
-                        "deco" => {
-                            decorations.push(parse_decoration(value.trim(), DecoLayer::Background)?)
-                        }
-                        "fgdeco" => {
-                            decorations.push(parse_decoration(value.trim(), DecoLayer::Foreground)?)
-                        }
+                        "exit" => match parse_exit(value.trim()) {
+                            Ok(exit) => exits.push(exit),
+                            Err(e) => fail_or_warn!(e),
+                        },
+                        "block" => match parse_path_block(value.trim(), false) {
+                            Ok(b) => path_blocks.push(b),
+                            Err(e) => fail_or_warn!(e),
+                        },
+                        "deathblock" => match parse_path_block(value.trim(), true) {
+                            Ok(b) => path_blocks.push(b),
+                            Err(e) => fail_or_warn!(e),
+                        },
+                        "deco" => match parse_decoration(value.trim(), DecoLayer::Background) {
+                            Ok(d) => decorations.push(d),
+                            Err(e) => fail_or_warn!(e),
+                        },
+                        "fgdeco" => match parse_decoration(value.trim(), DecoLayer::Foreground) {
+                            Ok(d) => decorations.push(d),
+                            Err(e) => fail_or_warn!(e),
+                        },
                         "camera" => match value.trim() {
                             "lock-bottom" => camera_lock_bottom = true,
-                            other => return Err(format!("unknown camera mode '{}'", other)),
+                            other => fail_or_warn!(format!("unknown camera mode '{}'", other)),
                         },
-                        other => return Err(format!("unknown header key '{}'", other)),
+                        other => fail_or_warn!(format!("unknown header key '{}'", other)),
                     }
                     continue;
                 }
@@ -214,7 +253,25 @@ impl LevelData {
             grid_lines.pop();
         }
         if grid_lines.is_empty() {
-            return Err("level has no tile grid".to_string());
+            if !lenient {
+                return Err("level has no tile grid".to_string());
+            }
+            warnings.push("level had no tile grid; created a 10x10 fallback grid".to_string());
+            let mut tiles = vec![vec![tiles::EMPTY; 10]; 10];
+            tiles[9].fill(tiles::SOLID);
+            return Ok((
+                LevelData {
+                    id,
+                    name,
+                    spawn: Self::spawn_pixels((1, 8)),
+                    tiles,
+                    path_blocks,
+                    decorations,
+                    exits: Vec::new(),
+                    camera_lock_bottom,
+                },
+                warnings,
+            ));
         }
 
         let width = grid_lines.iter().map(|l| l.chars().count()).max().unwrap();
@@ -239,19 +296,21 @@ impl LevelData {
                     'K' => tiles::CAPE,
                     'P' => {
                         if spawn.is_some() {
-                            return Err("level has more than one spawn point 'P'".to_string());
+                            fail_or_warn!("level has more than one spawn point 'P'".to_string());
+                        } else {
+                            // Center the player horizontally in the tile, feet on its floor
+                            spawn = Some(Self::spawn_pixels((x, y)));
                         }
-                        // Center the player horizontally in the tile, feet on its floor
-                        spawn = Some(Self::spawn_pixels((x, y)));
                         tiles::EMPTY
                     }
                     other => {
-                        return Err(format!(
+                        fail_or_warn!(format!(
                             "unknown tile character '{}' at line {}, column {}",
                             other,
                             y + 1,
                             x + 1
                         ));
+                        tiles::EMPTY
                     }
                 };
                 row.push(tile);
@@ -261,20 +320,35 @@ impl LevelData {
             tiles.push(row);
         }
 
-        let spawn = spawn.ok_or("level has no spawn point 'P'")?;
+        let spawn = match spawn {
+            Some(s) => s,
+            None if lenient => {
+                warnings.push("level had no spawn point 'P'; placed fallback at 0,0".to_string());
+                tiles[0][0] = tiles::EMPTY;
+                Self::spawn_pixels((0, 0))
+            }
+            None => return Err("level has no spawn point 'P'".to_string()),
+        };
 
-        validate_exits(&tiles, &exits)?;
+        if lenient {
+            repair_exits(&tiles, &mut exits, &mut warnings);
+        } else {
+            validate_exits(&tiles, &exits)?;
+        }
 
-        Ok(LevelData {
-            id,
-            name,
-            spawn,
-            tiles,
-            path_blocks,
-            decorations,
-            exits,
-            camera_lock_bottom,
-        })
+        Ok((
+            LevelData {
+                id,
+                name,
+                spawn,
+                tiles,
+                path_blocks,
+                decorations,
+                exits,
+                camera_lock_bottom,
+            },
+            warnings,
+        ))
     }
 
     /// Serialize the level back into the ASCII file format that [`parse`]
@@ -513,12 +587,17 @@ impl LevelData {
         }
     }
 
-    /// Snap the spawn back inside the current grid bounds.
+    /// Snap the spawn back inside the current grid bounds, clearing any tile
+    /// (and exit routing) at the destination cell so `to_text` stays valid.
     fn clamp_spawn(&mut self) {
         let (sx, sy) = self.spawn_tile();
         let x = sx.min(self.width().saturating_sub(1));
         let y = sy.min(self.height().saturating_sub(1));
         self.spawn = Self::spawn_pixels((x, y));
+        if self.tiles[y][x] != tiles::EMPTY {
+            self.tiles[y][x] = tiles::EMPTY;
+            self.exits.retain(|e| e.tile != (x, y));
+        }
     }
 }
 
@@ -609,6 +688,50 @@ fn validate_exits(tiles: &[Vec<u32>], exits: &[ExitDoor]) -> Result<(), String> 
     }
 
     Ok(())
+}
+
+/// Lenient counterpart to [`validate_exits`]: drops stray or duplicate `exit:`
+/// entries not sitting on a door tile, and adds a placeholder `-> end` target
+/// for any door tile missing an `exit:` entry, recording a warning for each.
+fn repair_exits(tiles: &[Vec<u32>], exits: &mut Vec<ExitDoor>, warnings: &mut Vec<String>) {
+    let mut seen: std::collections::HashSet<TilePos> = std::collections::HashSet::new();
+    exits.retain(|exit| {
+        let (x, y) = exit.tile;
+        let on_door = tiles
+            .get(y)
+            .and_then(|row| row.get(x))
+            .is_some_and(|&t| is_door_tile(t));
+        if !on_door {
+            warnings.push(format!(
+                "dropped exit at {},{} (not on an exit door tile)",
+                x, y
+            ));
+            return false;
+        }
+        if !seen.insert(exit.tile) {
+            warnings.push(format!(
+                "dropped duplicate exit declared for door at {},{}",
+                x, y
+            ));
+            return false;
+        }
+        true
+    });
+
+    for (y, row) in tiles.iter().enumerate() {
+        for (x, &tile) in row.iter().enumerate() {
+            if is_door_tile(tile) && !seen.contains(&(x, y)) {
+                warnings.push(format!(
+                    "exit door at {},{} had no target; defaulted to '{}'",
+                    x, y, END_DEST
+                ));
+                exits.push(ExitDoor {
+                    tile: (x, y),
+                    dest: END_DEST.to_string(),
+                });
+            }
+        }
+    }
 }
 
 /// Whether every consecutive segment (including the closing wrap when `closed`)
@@ -811,6 +934,57 @@ pub fn load_dir_entries(dir: &str) -> Result<Vec<(std::path::PathBuf, LevelData)
             ));
         }
         levels.push((path, level));
+    }
+    Ok(levels)
+}
+
+/// Like [`load_dir_entries`], but parses each level leniently so the level
+/// editor can still open and repair files with stray/missing `exit:` headers
+/// or other fixable issues. Each entry includes any repair warnings produced.
+pub fn load_dir_entries_lenient(
+    dir: &str,
+) -> Result<Vec<(std::path::PathBuf, LevelData, Vec<String>)>, String> {
+    let mut paths: Vec<_> = std::fs::read_dir(dir)
+        .map_err(|e| format!("failed to read levels directory '{}': {}", dir, e))?
+        .filter_map(|entry| entry.ok().map(|e| e.path()))
+        .filter(|p| p.extension().is_some_and(|ext| ext == "txt"))
+        .collect();
+    paths.sort();
+
+    let mut levels = Vec::new();
+    let mut seen_ids: std::collections::HashMap<String, std::path::PathBuf> =
+        std::collections::HashMap::new();
+    for path in paths {
+        let text =
+            std::fs::read_to_string(&path).map_err(|e| format!("{}: {}", path.display(), e))?;
+        let (mut level, mut warnings) = LevelData::parse_lenient(&text)
+            .map_err(|e| format!("{}: {}", path.display(), e))?;
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("level")
+            .to_string();
+        if level.id.is_empty() {
+            level.id = stem.clone();
+        }
+        if let Some(prev) = seen_ids.get(&level.id) {
+            let old_id = level.id.clone();
+            let mut candidate = stem;
+            let mut n = 2;
+            while seen_ids.contains_key(&candidate) {
+                candidate = format!("{old_id}_{n}");
+                n += 1;
+            }
+            warnings.push(format!(
+                "duplicate level id '{}' (already in {}); renamed to '{}'",
+                old_id,
+                prev.display(),
+                candidate
+            ));
+            level.id = candidate;
+        }
+        seen_ids.insert(level.id.clone(), path.clone());
+        levels.push((path, level, warnings));
     }
     Ok(levels)
 }
@@ -1213,5 +1387,24 @@ mod tests {
 
         let err = LevelData::parse("camera: bogus\n\nP.\n11").unwrap_err();
         assert!(err.contains("unknown camera mode"), "got: {err}");
+    }
+
+    #[test]
+    fn parse_lenient_repairs_stray_and_missing_exits_and_missing_spawn() {
+        let (level, warnings) =
+            LevelData::parse_lenient("exit: 0,0 -> end\n\n..E\n111\n").unwrap();
+        assert_eq!(level.spawn_tile(), (0, 0));
+        assert_eq!(
+            level.exits,
+            vec![ExitDoor {
+                tile: (2, 0),
+                dest: END_DEST.to_string()
+            }]
+        );
+        assert!(warnings.iter().any(|w| w.contains("no spawn")));
+        assert!(warnings.iter().any(|w| w.contains("dropped exit at 0,0")));
+        assert!(warnings.iter().any(|w| w.contains("exit door at 2,0")));
+        // The repaired level must now pass strict parsing after round-trip.
+        assert!(LevelData::parse(&level.to_text()).is_ok());
     }
 }
