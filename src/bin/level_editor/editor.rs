@@ -18,10 +18,11 @@ use crate::layout::{
     BLOCK_BTN, CAM_LOCK_BTN, DECO_BTN, EXIT_BTN, HUD_TOP, LEVELS_BTN, MAX_OVERLAY_ROWS, NORMAL_BTN,
     PATH_LOOP_BTN, PATH_NEW_BTN, PLAY_BTN, RESIZE_BOT_BTN, RESIZE_LEFT_BTN, RESIZE_RIGHT_BTN,
     RESIZE_TOP_BTN, SELECT_BTN, TILE_AREA_TOP, TITLE_BTN, TOP_BAR_HEIGHT, VIEW_WIDTH, cursor_tile,
-    cursor_tile_i, exit_dest_btn, in_deco_picker, in_overlay, in_title_dialog, overlay_row_at,
-    palette_slot_at, picker_sprite_at,
+    cursor_tile_i, exit_dest_btn, in_deco_picker, in_overlay, in_title_dialog,
+    overlay_move_buttons, overlay_row_at, palette_slot_at, picker_sprite_at,
 };
 use crate::path_edit::{self, Drag, toggle_deadly, toggle_loop};
+use crate::reorder::{group_index_for, level_groups, move_group};
 use crate::select::{SelectDrag, Selection, clamp_move_target, move_selection};
 use crate::tools::{Tool, apply_tool, erase_deco, is_door, layer_name, place_deco, reconcile_exit};
 
@@ -351,6 +352,40 @@ impl Editor {
         let max_scroll = count.saturating_sub(MAX_OVERLAY_ROWS);
         let next = (self.overlay_scroll as isize + delta as isize).clamp(0, max_scroll as isize);
         self.overlay_scroll = next as usize;
+    }
+
+    /// Re-order the level group at `group_idx` up (`-1`) or down (`+1`),
+    /// updating IDs, filenames, and exit routing on disk, and keeping
+    /// `self.current` pointed at the same level.
+    pub fn move_level_group(&mut self, group_idx: usize, delta: isize) {
+        match move_group(&mut self.docs, self.current, group_idx, delta, true) {
+            Ok(Some(new_current)) => {
+                self.current = new_current;
+                self.retitle = true;
+                // Keep the moved/current row visible in the overlay.
+                if let Some(overlay) = self.overlay {
+                    let max_scroll = self
+                        .overlay_row_count(overlay)
+                        .saturating_sub(MAX_OVERLAY_ROWS);
+                    if self.current < self.overlay_scroll {
+                        self.overlay_scroll = self.current;
+                    } else if self.current >= self.overlay_scroll + MAX_OVERLAY_ROWS {
+                        self.overlay_scroll =
+                            (self.current + 1 - MAX_OVERLAY_ROWS).min(max_scroll);
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(e) => eprintln!("Failed to reorder levels: {e}"),
+        }
+    }
+
+    /// Move the currently active level's group up (`-1`) or down (`+1`).
+    pub fn move_current_level(&mut self, delta: isize) {
+        let groups = level_groups(&self.docs);
+        if let Some(g_idx) = group_index_for(&groups, self.current) {
+            self.move_level_group(g_idx, delta);
+        }
     }
 
     /// Run a single [`UICommand`]. This is the one place each action's effect
@@ -855,6 +890,24 @@ impl Editor {
         let count = self.overlay_row_count(overlay);
         match overlay_row_at(count, self.overlay_scroll, x, y) {
             Some(i) => {
+                // In browse mode, clicking a row's up/down reorder button moves
+                // that level group without closing the overlay.
+                if overlay == Overlay::Jump
+                    && let Some((up_btn, down_btn)) =
+                        overlay_move_buttons(count, self.overlay_scroll, i)
+                {
+                    let groups = level_groups(&self.docs);
+                    if let Some(g_idx) = groups.iter().position(|g| g.start == i) {
+                        if up_btn.contains(x, y) {
+                            self.move_level_group(g_idx, -1);
+                            return;
+                        }
+                        if down_btn.contains(x, y) {
+                            self.move_level_group(g_idx, 1);
+                            return;
+                        }
+                    }
+                }
                 match overlay {
                     Overlay::Jump => self.switch_to = Some(i),
                     Overlay::PickDest => {

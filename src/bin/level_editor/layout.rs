@@ -133,7 +133,7 @@ pub fn exit_dest_btn(palette_slots: usize) -> ButtonRect {
 
 // Level-browser overlay layout (a centred panel listing every level, scrolling
 // once there are more levels than fit in the play area).
-pub const OVERLAY_W: i32 = 440;
+pub const OVERLAY_W: i32 = 480;
 pub const OVERLAY_ROW_H: i32 = 24;
 pub const OVERLAY_PAD: i32 = 10;
 pub const OVERLAY_TITLE_H: i32 = 26;
@@ -198,6 +198,32 @@ pub fn overlay_row_at(count: usize, scroll: usize, x: i32, y: i32) -> Option<usi
 pub fn in_overlay(count: usize, x: i32, y: i32) -> bool {
     let r = overlay_rect(count);
     x >= r.x() && x < r.x() + r.width() as i32 && y >= r.y() && y < r.y() + r.height() as i32
+}
+
+/// Bounding rects `(up_btn, down_btn)` for the reorder buttons on the right
+/// side of visible overlay row `row_idx`, or `None` if `row_idx` is scrolled
+/// out of view.
+pub fn overlay_move_buttons(
+    count: usize,
+    scroll: usize,
+    row_idx: usize,
+) -> Option<(ButtonRect, ButtonRect)> {
+    let visible = overlay_visible_rows(count);
+    if row_idx < scroll || row_idx >= scroll + visible {
+        return None;
+    }
+    let r = overlay_rect(count);
+    let ry = r.y() + OVERLAY_TITLE_H + OVERLAY_PAD + (row_idx - scroll) as i32 * OVERLAY_ROW_H;
+    let btn_w = 20u32;
+    let btn_h = (OVERLAY_ROW_H - 4) as u32;
+    let gap = 4;
+    let down_x = r.x() + r.width() as i32 - OVERLAY_PAD - btn_w as i32 - 2;
+    let up_x = down_x - gap - btn_w as i32;
+    let by = ry + 1;
+    Some((
+        ButtonRect::new(up_x, by, btn_w, btn_h),
+        ButtonRect::new(down_x, by, btn_w, btn_h),
+    ))
 }
 
 /// Index of the HUD palette slot under an x position, for a bar of `count`

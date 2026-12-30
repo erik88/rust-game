@@ -19,9 +19,10 @@ use crate::layout::{
     OVERLAY_TITLE_H, PATH_LOOP_BTN, PATH_NEW_BTN, PICKER_CELL, PICKER_H, PICKER_ROWS, PICKER_W,
     PICKER_X, PICKER_Y, PLAY_BTN, PLAY_HEIGHT, RESIZE_BOT_BTN, RESIZE_LEFT_BTN, RESIZE_RIGHT_BTN,
     RESIZE_TOP_BTN, SELECT_BTN, SLOT, SLOT_PAD, TILE_AREA_TOP, TITLE_BTN, TOP_BAR_HEIGHT,
-    VIEW_HEIGHT, VIEW_WIDTH, cursor_tile_i, exit_dest_btn, in_deco_picker, overlay_rect,
-    overlay_visible_rows, title_dialog_rect,
+    VIEW_HEIGHT, VIEW_WIDTH, cursor_tile_i, exit_dest_btn, in_deco_picker, overlay_move_buttons,
+    overlay_rect, overlay_visible_rows, title_dialog_rect,
 };
+use crate::reorder::level_groups;
 use crate::select::{SelectDrag, Selection, clamp_move_target};
 use crate::tools::Tool;
 
@@ -695,7 +696,7 @@ pub fn draw_level_overlay(
     let _ = canvas.draw_rect(r);
 
     let base_title = match overlay {
-        Overlay::Jump => "Go to level  (Esc to close)",
+        Overlay::Jump => "Go to level  (Shift+Up/Dn reorder, Esc close)",
         Overlay::PickDest => "Pick destination  (Esc to cancel)",
     };
     let title = if count > MAX_OVERLAY_ROWS {
@@ -724,6 +725,7 @@ pub fn draw_level_overlay(
         (r.x() + r.width() as i32 - OVERLAY_PAD, sep_y),
     );
 
+    let groups = level_groups(docs);
     let first = r.y() + OVERLAY_TITLE_H + OVERLAY_PAD;
     let visible = overlay_visible_rows(count);
     for (row, i) in (scroll..count).take(visible).enumerate() {
@@ -750,6 +752,20 @@ pub fn draw_level_overlay(
                 Color::RGB(222, 222, 234)
             };
             font::draw_text(canvas, r.x() + OVERLAY_PAD + 4, ry + 4, &label, color, 1);
+
+            // In browse mode, draw up/down reorder buttons on each main-level row.
+            if overlay == Overlay::Jump
+                && let Some(g_idx) = groups.iter().position(|g| g.start == i)
+                && let Some((up_btn, down_btn)) = overlay_move_buttons(count, scroll, i)
+            {
+                draw_reorder_btn(canvas, up_btn, ArrowDir::Up, g_idx > 0);
+                draw_reorder_btn(
+                    canvas,
+                    down_btn,
+                    ArrowDir::Down,
+                    g_idx + 1 < groups.len(),
+                );
+            }
         } else {
             let label = format!(" --  End of Game  [{}]", rustgame::level::END_DEST);
             font::draw_text(
@@ -1025,6 +1041,25 @@ enum ArrowDir {
     Right,
     Up,
     Down,
+}
+
+/// Draw a small up/down reorder button inside a level-browser row.
+fn draw_reorder_btn(canvas: &mut WindowCanvas, b: ButtonRect, dir: ArrowDir, enabled: bool) {
+    let (fill, border, fg) = if enabled {
+        (
+            Color::RGB(46, 46, 62),
+            Color::RGB(105, 105, 135),
+            Color::RGB(220, 220, 238),
+        )
+    } else {
+        (
+            Color::RGB(32, 32, 44),
+            Color::RGB(56, 56, 72),
+            Color::RGB(85, 85, 105),
+        )
+    };
+    draw_button_frame(canvas, b, fill, border);
+    draw_arrow_shape(canvas, b, dir, fg);
 }
 
 /// Draw a resize button (grow on left-click, shrink on right-click).

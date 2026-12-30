@@ -33,6 +33,7 @@ mod draw;
 mod editor;
 mod layout;
 mod path_edit;
+mod reorder;
 mod select;
 #[cfg(test)]
 mod testutil;
@@ -181,6 +182,11 @@ fn main() -> Result<(), String> {
                     if key == Keycode::Escape && editor.overlay.is_some() {
                         // Esc dismisses an open overlay before it means "quit".
                         editor.execute(UICommand::CloseOverlay);
+                    } else if editor.overlay == Some(editor::Overlay::Jump)
+                        && (shift || ctrl)
+                        && matches!(key, Keycode::Up | Keycode::Down)
+                    {
+                        editor.move_current_level(if key == Keycode::Up { -1 } else { 1 });
                     } else if editor.overlay.is_some()
                         && matches!(key, Keycode::Up | Keycode::Down)
                     {
@@ -399,7 +405,7 @@ fn print_controls() {
         "  Modes (toolbar/keys): F1 Normal tiles | F2 path blocks | F3 decorations | F4 exit doors | F5 select"
     );
     println!(
-        "  Levels      : the 'Lv n/m' button or Tab opens the level browser; click a level to jump"
+        "  Levels      : the 'Lv' button or Tab opens the level browser; click to jump, ^/v or Shift+Up/Down to reorder"
     );
     println!(
         "  Normal mode : click palette bar to pick a tool, left-click paints, right-click erases"
