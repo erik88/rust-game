@@ -1,5 +1,5 @@
 id: level06b
-name: Ferrying Blocks
+name: In the sky
 exit: 12,4 -> level07
 
 ....................
